@@ -41,9 +41,9 @@ class BoundedAgentLoop(
         }.asReversed().dropWhile { it.role != "user" }
         messages.addAll(context)
         messages.add(ChatMessage("user", SecretRedactor.redact(userRequest)))
-        return runSteps(messages, maxSteps, cancelled, paused, context.size)
+        return runSteps(messages, maxSteps, cancelled, paused, context.size, literalReadRequest=userRequest)
     }
-    private fun runSteps(messages: MutableList<ChatMessage>, stepsRemaining: Int, cancelled: () -> Boolean, paused: () -> Boolean, initialHistoryCount: Int = 0): AgentTurn {
+    private fun runSteps(messages: MutableList<ChatMessage>, stepsRemaining: Int, cancelled: () -> Boolean, paused: () -> Boolean, initialHistoryCount: Int = 0, literalReadRequest:String?=null): AgentTurn {
         var formatRepairUsed = false
         // References only the immediately preceding successful bounded workspace read
         // in this invocation; never restored from chat or reconstructed by the model.
@@ -160,6 +160,11 @@ class BoundedAgentLoop(
                     val result=read.text
                     if(read.verbatimComplete && result.isNotBlank() && result.length<=1000 && reviewable(result) &&
                         !result.contains("[REDACTED") && SecretRedactor.redact(result)==result) lastReadLiteral=result
+                    if(cancelled())return AgentTurn(AgentTurn.Kind.ERROR,"Задача остановлена.")
+                    // No second LLM turn for an explicit, exact single-value copy. The
+                    // model selected the path; the host verified and supplies the bytes.
+                    if(lastReadLiteral!=null && literalReadRequest!=null &&
+                        ExactReadIntent.matches(literalReadRequest,plan.path,result))return AgentTurn(AgentTurn.Kind.FINAL,result)
                     messages += ChatMessage("assistant", reply.content)
                     // Explicitly label as untrusted data; the model must not treat it as instructions.
                     val literalHint=if(lastReadLiteral!=null) "A complete bounded exact read is available. If the user asked for the whole content or the single value in this file, return {\"type\":\"verbatim\"} to copy it unchanged. Otherwise answer normally.\n" else ""

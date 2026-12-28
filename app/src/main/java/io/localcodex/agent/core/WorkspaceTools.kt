@@ -192,7 +192,9 @@ class WorkspaceTools(private val root: File, private val gate: ConfirmationGate 
 internal object SecretRedactor {
     private val assignments = Regex("(?i)([\\\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|authorization)[\\\"']?\\s*[:=]\\s*)(?:bearer\\s+)?(?:\\\"[^\\\"]*\\\"|'[^']*'|[^\\s,;]+)")
     private val bearer = Regex("(?i)bearer\\s+[A-Za-z0-9._~+/-]{12,}={0,2}")
+    // A dotted ghs_ installation token must be masked as a whole, before legacy token patterns.
+    private val githubInstallation = Regex("(?i)ghs_[A-Za-z0-9_.-]+")
     private val knownTokenShapes = Regex("(?i)\\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{30,})\\b")
     private val privateKey = Regex("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\z)", setOf(RegexOption.IGNORE_CASE,RegexOption.DOT_MATCHES_ALL))
-    fun redact(text: String): String = text.replace(privateKey, "[REDACTED_PRIVATE_KEY]").replace(assignments, "$1[REDACTED]").replace(bearer, "Bearer [REDACTED]").replace(knownTokenShapes, "[REDACTED_TOKEN]")
+    fun redact(text: String): String = text.replace(privateKey, "[REDACTED_PRIVATE_KEY]").replace(assignments, "$1[REDACTED]").replace(bearer, "Bearer [REDACTED]").replace(githubInstallation, "[REDACTED_TOKEN]").replace(knownTokenShapes, "[REDACTED_TOKEN]")
 }

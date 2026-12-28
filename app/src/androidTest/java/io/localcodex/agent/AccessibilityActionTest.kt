@@ -1,0 +1,171 @@
+package io.localcodex.agent
+
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.UiAutomation
+import android.graphics.Rect
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityNodeInfo
+import androidx.test.platform.app.InstrumentationRegistry
+import io.localcodex.agent.accessibility.VisibleScreenPreview
+import io.localcodex.agent.accessibility.VisibleScreenPreviewService as Service
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+
+/**
+ * Isolated .smoke AVD only. Test code invokes the same UI-facing prepare/arm methods;
+ * the only way to actuate the production callback is a coordinate tap on the real
+ * SystemUI accessibility button. No call to performAction in test code.
+ */
+class AccessibilityActionTest {
+    private val instrumentation=InstrumentationRegistry.getInstrumentation()
+    private val fixture="io.localcodex.agent.smoke.test"
+    private val component="$fixture/io.localcodex.agent.fixture.AccessibilityFixtureActivity"
+    private lateinit var automation:UiAutomation
+
+    @Before fun init(){
+        check(instrumentation.targetContext.packageName=="io.localcodex.agent.smoke")
+        check(instrumentation.context.packageName==fixture)
+        check(InstrumentationRegistry.getArguments().getString("accessibilitySmoke")=="true")
+        automation=checkNotNull(instrumentation.getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES))
+        automation.serviceInfo=automation.serviceInfo.apply {
+            flags=flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        }
+        await("service + system accessibility button available",15_000){Service.connected && Service.buttonAvailable}
+        bringFixture("reset")
+    }
+
+    @After fun cleanup(){ Service.clearSelection() }
+
+    private fun shell(cmd:String):String =
+        ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(cmd)).bufferedReader().use { it.readText() }
+    private fun await(what:String,ms:Long=8_000,condition:()->Boolean){
+        val deadline=SystemClock.elapsedRealtime()+ms
+        while(SystemClock.elapsedRealtime()<deadline){
+            if(condition())return
+            SystemClock.sleep(100)
+        }
+        fail("Timeout: $what")
+    }
+    private fun bringFixture(mode:String?=null){
+        val extra=mode?.let {" --es mode $it"}.orEmpty()
+        val out=shell("am start -W -f 0x30000000 -n $component$extra")
+        assertFalse(out,out.contains("Error:"))
+        await("fixture foreground"){ foreground()==fixture }
+        SystemClock.sleep(500)
+        val label=when(mode){"reset"->"Details";"changed"->"Overview";"sensitive"->"Enter password";else->null}
+        if(label!=null) await("fixture $label"){ hasText(label) }
+    }
+    private fun bringAgent(){
+        val pkg=instrumentation.targetContext.packageName
+        val out=shell("am start -W -f 0x30000000 -n $pkg/io.localcodex.agent.MainActivity")
+        assertFalse(out,out.contains("Error:"))
+        await("agent foreground"){ foreground()==pkg }
+    }
+    private fun foreground():String?{
+        val n=automation.rootInActiveWindow ?: return null
+        return try { n.packageName?.toString() } finally { n.recycle() }
+    }
+    private fun hasText(text:String):Boolean{
+        val root=automation.rootInActiveWindow ?: return false
+        return try {
+            if(root.packageName?.toString()!=fixture)return false
+            val matches=root.findAccessibilityNodeInfosByText(text)
+            try { matches.any{it.text?.toString()==text && it.isVisibleToUser} } finally { matches.forEach{it.recycle()} }
+        }finally { root.recycle() }
+    }
+
+    private fun a11yBounds():Rect?{
+        val results=linkedSetOf<Rect>()
+        val windows=automation.windows ?: return null
+        try {
+            for(w in windows){
+                val root=w.root ?: continue
+                try {
+                    if(root.packageName?.toString()!="com.android.systemui")continue
+                    val nodes=root.findAccessibilityNodeInfosByViewId("com.android.systemui:id/accessibility_button")
+                    try {
+                        nodes.filter{it.isVisibleToUser && it.isEnabled && it.isClickable}.forEach{
+                            val b=Rect();it.getBoundsInScreen(b)
+                            if(!b.isEmpty)results.add(b)
+                        }
+                    }finally { nodes.forEach{it.recycle()} }
+                }finally { root.recycle() }
+            }
+        }finally { windows.forEach{it.recycle()} }
+        return results.singleOrNull()
+    }
+    private fun tapA11y(){
+        var bounds:Rect?=null
+        await("unique visible real SystemUI accessibility button",10_000){ a11yBounds().also{bounds=it}!=null }
+        val b=checkNotNull(bounds)
+        val out=shell("input tap ${b.centerX()} ${b.centerY()}")
+        assertFalse(out,out.contains("Error"))
+    }
+    private fun preview():VisibleScreenPreview{
+        assertEquals(fixture,foreground())
+        assertTrue(Service.prepareManualPreview(fixture))
+        tapA11y()
+        var review:VisibleScreenPreview?=null
+        await("fresh real service preview"){ Service.consumePreview().also{review=it}!=null }
+        return checkNotNull(review).also { assertEquals(fixture,it.packageName) }
+    }
+    private fun arm(p:VisibleScreenPreview){
+        val target=p.clickTargets.single{it.label=="Details"}
+        assertTrue("exact selected fixture node",Service.armManualClick(fixture,p.reviewId,target.id))
+    }
+    private fun result():Boolean{
+        var value:Boolean?=null
+        await("one-shot service outcome"){Service.consumeClickResult().also{value=it}!=null}
+        return checkNotNull(value)
+    }
+
+    @Test fun physicalButtonClicksExactlyOnce(){
+        val p=preview()
+        arm(p)
+        // Armed, but no actual system button activation yet.
+        assertTrue(hasText("Fixture taps: 0"))
+        tapA11y()
+        assertTrue("Android accepted the service's ACTION_CLICK",result())
+        await("fixture received exactly one click"){hasText("Fixture taps: 1")}
+        tapA11y()
+        SystemClock.sleep(500)
+        assertNull(Service.consumeClickResult())
+        assertTrue(hasText("Fixture taps: 1"))
+    }
+    @Test fun appSwitchAndReturnMustStillBeSameWindow(){
+        val p=preview()
+        bringAgent()
+        arm(p)
+        bringFixture()
+        // Strict policy may reject regenerated Android window identities. This test
+        // is deliberately a release gate: navigation is the actual user workflow.
+        tapA11y()
+        assertTrue("normal app return must preserve exact window or safely redesign flow",result())
+        await("fixture received exactly one click after return"){hasText("Fixture taps: 1")}
+    }
+    @Test fun changedLabelFailsAndCannotReplay(){
+        val p=preview();arm(p)
+        bringFixture("changed");tapA11y()
+        assertFalse("changed tree rejected",result())
+        assertTrue(hasText("Fixture taps: 0"))
+        bringFixture("reset");tapA11y()
+        SystemClock.sleep(500)
+        assertNull(Service.consumeClickResult())
+        assertTrue(hasText("Fixture taps: 0"))
+    }
+    @Test fun revokedOrSensitiveCannotClick(){
+        arm(preview());Service.clearSelection();tapA11y()
+        SystemClock.sleep(500)
+        assertNull(Service.consumeClickResult())
+        assertTrue(hasText("Fixture taps: 0"))
+        bringFixture("sensitive")
+        assertTrue(Service.prepareManualPreview(fixture))
+        tapA11y()
+        SystemClock.sleep(1_000)
+        assertNull(Service.consumePreview())
+        assertTrue(hasText("Fixture taps: 0"))
+    }
+}

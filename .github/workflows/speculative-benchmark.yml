@@ -1,0 +1,53 @@
+name: Host CPU speculative decoding measured comparison
+on:
+  workflow_dispatch:
+  push:
+    branches: ['dev/spec-bench/**']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned CPU server and exact immutable model weights
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/spec-out"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 180 'https://github.com/ggml-org/llama.cpp/releases/download/b11147/llama-b11147-bin-ubuntu-x64.tar.gz' -o "$RUNNER_TEMP/llama-cpu.tar.gz"
+          echo "e595f4cf393b3c9846a19bea6cf4bc24ae97982aecd7042de92de99c0ed320bd  $RUNNER_TEMP/llama-cpu.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/llama-cpu.tar.gz" -C "$RUNNER_TEMP"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/llama-b11147"
+          "$RUNNER_TEMP/llama-b11147/llama-server" --version 2>&1 | tee "$RUNNER_TEMP/spec-out/version.txt"
+          "$RUNNER_TEMP/llama-b11147/llama-server" --help > "$RUNNER_TEMP/spec-out/help.txt" 2>&1
+          for flag in --spec-type --spec-draft-model --spec-draft-threads --spec-draft-threads-batch --spec-draft-ngl --spec-draft-n-max --metrics --cache-ram; do
+            grep -F -- "$flag" "$RUNNER_TEMP/spec-out/help.txt" >/dev/null
+          done
+          grep -F 'draft-simple' "$RUNNER_TEMP/spec-out/help.txt" >/dev/null
+          target="$RUNNER_TEMP/Qwen3-4B-Instruct-2507-Q3_K_S.gguf"
+          draft="$RUNNER_TEMP/Qwen3-0.6B-Q4_0.gguf"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 900 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q3_K_S.gguf' -o "$target"
+          test "$(stat -c %s "$target")" = 1886997600
+          echo "0ce20058cc0ed6b6c9213bb383589327e458c12ffce0842fc96867042d669c75  $target" | sha256sum -c
+          curl -fL --retry 2 --connect-timeout 15 --max-time 600 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/233b3855f89029f46416b3e8fe5970c79b2ad25d/Qwen3-0.6B-Q4_0.gguf' -o "$draft"
+          test "$(stat -c %s "$draft")" = 382156480
+          echo "b7b25e3da47d2ed5dadb412377bf82f29414b379c87e6404e808dd29f1cf06bd  $draft" | sha256sum -c
+          sha256sum "$target" "$draft" > "$RUNNER_TEMP/spec-out/weights.sha256"
+          lscpu > "$RUNNER_TEMP/spec-out/host-cpu.txt"
+          free -b > "$RUNNER_TEMP/spec-out/host-memory.txt"
+      - name: Measure baseline and exact draft-simple on same 4 GiB CPU budget
+        run: |
+          python3 experiments/speculative-benchmark/compare.py --root "$RUNNER_TEMP"
+      - name: Retain measurements only and clean weights
+        if: always()
+        run: |
+          sudo systemctl stop localcodex-spec-b0 localcodex-spec-s0 localcodex-spec-s1 localcodex-spec-b1 || true
+          rm -f "$RUNNER_TEMP/Qwen3-4B-Instruct-2507-Q3_K_S.gguf" "$RUNNER_TEMP/Qwen3-0.6B-Q4_0.gguf" "$RUNNER_TEMP/llama-cpu.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: host-cpu-speculative-comparison
+          path: ${{ runner.temp }}/spec-out/
+          retention-days: 7

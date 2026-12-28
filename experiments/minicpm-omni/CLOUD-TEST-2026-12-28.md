@@ -438,3 +438,11 @@ Exact official ungated artifact 3,486,040,064 bytes SHA-256 `5fe10535721076d5247
 ## Next candidates
 
 Qwen3.5 4B Q3_K_S, pinned public Unsloth GGUF 2,105,791,648 bytes (SHA `7e2dd96b6141226b62fa88c775db06e0e9ff0aa84130805d7091a768868a3353`), architecture supported in pinned upstream source, actual load/quality unverified. Test next. Gemma4 E4B official QAT GGUF 5.15 GB: substantially larger, not yet tested.
+
+## Qwen3.5 4B Q3_K_S — partial observed experiment
+
+Exact public pinned artifact verified: 2,105,791,648 bytes, SHA-256 `7e2dd96b6141226b62fa88c775db06e0e9ff0aa84130805d7091a768868a3353`. Same desktop CPU worker, 4 threads, ctx512, greedy, model Jinja template. Load 951 ms; observed peak RSS 2,224,792 KiB; baseline TTFT 1.98–3.17 s, wall 2.26–16.4 s.
+
+Observed five-task baseline: arithmetic wrongly answered 115; logic truncated after partially correct professions; JSON had all fields including numeric room correct but enclosed Markdown; Python code correct; balls answer contradictory/truncated. Expanded arithmetic 128 still wrong; logic 256 named all professions correctly but truncated before full age order and used flawed reasoning; balls 256 corrected itself to 15 total, 9 red and 6 blue, red more (152 generated tokens; wall 14.534 s, TTFT 1.974 s).
+
+The cloud machine disconnected after the last expanded response and returned with an empty scratch workspace. These are measurements reported by the running test agent prior to the disconnect; original raw log files are no longer available, and exact app agent read/write tests did not run. Do not rank missing tests as failures or claim a completed benchmark. Current recommendation remains Qwen3 4B: verified agent read proposal and better observed arithmetic correctness. Continue Qwen3.5 only as a candidate, not an enabled or measured device profile.

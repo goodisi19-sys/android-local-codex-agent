@@ -39,11 +39,18 @@ class AccessibilityActionTest {
         // earlier bound service in the first CI run. Enable it from the test
         // process only after UiAutomation is attached without suppression.
         bringAgent()
-        if(!Service.connected || !Service.buttonAvailable) configureService()
+        if(!Service.connected) configureService()
         await("service onServiceConnected",20_000){Service.connected}
         val dump=shell("dumpsys accessibility")
         val bound=dump.substringAfter("Bound services:{","").substringBefore("Enabled services:")
-        assertTrue("Service not bound:\n$dump",bound.contains("VisibleScreenPreviewService"))
+        // API 35 dumps the bound connection's label/capabilities, not its component.
+        // Confirm exact enabled component and shortcut in parallel with our own
+        // onServiceConnected signal and the actual bound-service record.
+        val enabled=dump.substringAfter("Enabled services:{","").substringBefore("Binding services:")
+        assertEquals(serviceComponent,shell("settings get secure enabled_accessibility_services").trim())
+        assertEquals(serviceComponent,shell("settings get secure accessibility_button_targets").trim())
+        assertTrue("Wrong enabled component:\n$dump",enabled.contains(serviceComponent))
+        assertTrue("Service not bound:\n$dump",bound.contains("Service[label=Local Codex,") && bound.contains("requestA11yBtn=true"))
         await("system accessibility button available",20_000){Service.buttonAvailable}
         bringFixture("reset")
         await("real SystemUI button visible",15_000){a11yBounds()!=null}

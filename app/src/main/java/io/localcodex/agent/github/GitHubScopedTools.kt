@@ -48,11 +48,11 @@ class GitHubScopedTools(
         val preview = client.prepareCommit(repo, branch, path, content, message)
         try {
             // Refuse ambiguous existing non-regular file or absent entry in a truncated listing.
-            require(if (entry != null) preview.baseSha == entry.sha else preview.baseSha == null && !listing.truncated) { "File not a reviewed regular entry or branch changed" }
+            require(preview.branchHeadSha == listing.headSha && (if (entry != null) preview.baseSha == entry.sha else preview.baseSha == null && !listing.truncated)) { "File not a reviewed regular entry or branch changed" }
             val old = preview.oldContent
             require(old == null || reviewable(old) && SecretRedactor.redact(old) == old) { "Existing content is not safe to review" }
             // Core already shows complete new text and commit message. This supplies exact target and old contents.
-            val text = "Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nПуть: $path\nSHA файла: ${preview.baseSha ?: "новый файл"}\nДо изменения:\n${old ?: "[не существует]"}"
+            val text = "Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nSHA ветки: ${preview.branchHeadSha}\nПуть: $path\nSHA файла: ${preview.baseSha ?: "новый файл"}\nДо изменения:\n${old ?: "[не существует]"}"
             require(text.length <= 8000 && SecretRedactor.redact(text) == text)
             return ScopedMutation(text, commit = { cancelled -> execute(preview, cancelled) }, revoke = { client.rejectPreview(preview.token) })
         } catch (e: Exception) {

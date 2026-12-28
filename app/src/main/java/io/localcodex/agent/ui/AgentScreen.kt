@@ -74,12 +74,13 @@ data class AgentChatMessage(
 
 enum class AgentRuntimeMode { Embedded, External }
 
-enum class AgentPage { Chat, Tasks, TaskDetails, Models, GitHub, Device, Logs, Settings }
+enum class AgentPage { Chat, Tasks, TaskDetails, Models, GitHub, Workspace, Device, Logs, Settings }
 
 data class AgentModelOption(val id: String, val label: String, val detail: String, val bytes: Long, val canLoad: Boolean, val source: String = "", val blockedReason: String? = null)
 data class AgentModelRow(val name: String, val detail: String, val isSelected: Boolean = false)
 data class AgentLogRow(val time: String, val level: String, val text: String)
 data class AgentTaskRow(val id: String, val title: String, val detail: String, val state: String)
+data class AgentWorkspaceFile(val path: String, val bytes: Long)
 data class AgentGitHubRepo(val fullName: String, val detail: String)
 data class AgentGitHubArtifact(val id: String, val name: String, val detail: String)
 data class AgentGitHubRun(val id: String, val title: String, val status: String, val detail: String)
@@ -146,6 +147,10 @@ data class AgentUiState(
     val screenStatus: String = "Предпросмотр не подготовлен",
     val screenPackage: String = "",
     val screenPreview: String? = null,
+    val workspaceFiles: List<AgentWorkspaceFile> = emptyList(),
+    val workspaceSelectedPath: String? = null,
+    val workspacePreview: String? = null,
+    val workspaceStatus: String = "Рабочая папка не проверена",
 )
 
 /** All effects leave through callbacks so the screen can be connected to any real backend. */
@@ -167,6 +172,7 @@ data class AgentScreenActions(
     val onTestApi: () -> Unit = {},
     val onRuntimeModeChange: (AgentRuntimeMode) -> Unit = {},
     val onDownloadModel: () -> Unit = {},
+    val onRemoveModel: () -> Unit = {},
     val onCancelDownload: () -> Unit = {},
     val onLoadEmbeddedModel: () -> Unit = {},
     val onEmbeddedModelChange: (String) -> Unit = {},
@@ -199,6 +205,10 @@ data class AgentScreenActions(
     val onPrepareScreenPreview: () -> Unit = {},
     val onConsumeScreenPreview: () -> Unit = {},
     val onClearScreenPreview: () -> Unit = {},
+    val onImportWorkspaceFile: () -> Unit = {},
+    val onWorkspaceFileSelect: (AgentWorkspaceFile) -> Unit = {},
+    val onExportWorkspaceFile: () -> Unit = {},
+    val onRefreshWorkspace: () -> Unit = {},
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -252,6 +262,7 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
                 AgentPage.Models -> ModelsPage(state, actions)
                 AgentPage.GitHub -> GitHubPage(state, actions)
                 AgentPage.Device -> DevicePage(state, actions)
+                AgentPage.Workspace -> WorkspacePage(state, actions)
                 AgentPage.Logs -> LogsPage(state.logs)
                 AgentPage.Settings -> SettingsPage(state, actions)
             }
@@ -404,6 +415,8 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
     val clipboard = LocalClipboardManager.current
     val selectedOption = state.modelOptions.firstOrNull { it.id == state.embeddedModelId }
     var downloadReview by remember { mutableStateOf<AgentModelOption?>(null) }
+    var removeReview by remember { mutableStateOf<AgentModelOption?>(null) }
+    removeReview?.let { option -> AlertDialog(onDismissRequest={removeReview=null},title={Text("Удалить скачанные веса?")},text={Text("Будут удалены только файлы ${option.label}, их можно скачать повторно.")},confirmButton={TextButton(onClick={ removeReview=null; if(selectedOption==option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking) actions.onRemoveModel() }){Text("Удалить")}},dismissButton={TextButton(onClick={removeReview=null}){Text("Отмена")}}) }
     downloadReview?.let { option ->
         AlertDialog(
             onDismissRequest = { downloadReview = null },
@@ -499,12 +512,13 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                         } else {
                             StatePill("Файл загружен · запуск недоступен")
                         }
+                        OutlinedButton(onClick={ removeReview=selectedOption },enabled=selectable && selectedOption!=null) { Text("Удалить скачанную модель") }
                     }
                     OutlinedButton(onClick = actions.onBenchmarkEmbedded, enabled = selectedOption?.canLoad == true && state.embeddedReady && selectable && state.runtimeMode == AgentRuntimeMode.Embedded) {
                         Text(if (state.benchmarking) "Измерение…" else "Проверить скорость и качество")
                     }
                     if (state.benchmarking) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    state.benchmarkSummary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    state.benchmarkSummary?.let { result -> Text(result, style = MaterialTheme.typography.bodySmall); TextButton(onClick={ clipboard.setText(AnnotatedString(result)) }) { Text("Копировать результаты") } }
                 }
             }
         }
@@ -691,6 +705,60 @@ private fun GitHubManualEditor(state: AgentUiState, actions: AgentScreenActions)
     }
 }
 
+
+@Composable
+private fun WorkspacePage(state: AgentUiState, actions: AgentScreenActions) {
+    val selected = state.workspaceFiles.firstOrNull { it.path == state.workspaceSelectedPath }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Text("Файлы проекта", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text("Агент может работать только с файлами внутри закрытой рабочей папки приложения. Импортируйте нужные файлы через системный выбор, а результат сохраняйте через экспорт.", style = MaterialTheme.typography.bodyMedium)
+            Text(state.workspaceStatus, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = actions.onImportWorkspaceFile, enabled = !state.busy) { Text("Импортировать") }
+                OutlinedButton(onClick = actions.onRefreshWorkspace, enabled = !state.busy) { Text("Обновить") }
+            }
+            if (state.workspaceFiles.isEmpty()) Text("Файлов в рабочей папке пока нет. Нажмите «Импортировать», чтобы добавить файл.")
+        }
+        items(state.workspaceFiles, key = { it.path }) { file ->
+            Card(
+                onClick = { actions.onWorkspaceFileSelect(file) },
+                enabled = !state.busy,
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = if (selected?.path == file.path) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(file.path, style = MaterialTheme.typography.titleSmall)
+                        Text("${file.bytes} байт", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (selected?.path == file.path) StatePill("Выбран")
+                }
+            }
+        }
+        selected?.let { file ->
+            item {
+                Divider()
+                Text(file.path, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Button(onClick = actions.onExportWorkspaceFile, enabled = !state.busy) { Text("Экспортировать выбранный файл") }
+                Text("Предпросмотр", style = MaterialTheme.typography.titleSmall)
+                state.workspacePreview?.let { preview ->
+                    Surface(modifier = Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp)) {
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(preview, Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                } ?: Text("Предпросмотр отсутствует или ещё не получен.", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
 @Composable
 private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
     val validPackage = state.screenPackage.trim().matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+"))
@@ -805,6 +873,7 @@ private fun EmptyPage(title: String, detail: String) {
 }
 
 private fun pageTitle(page: AgentPage) = when (page) {
+    AgentPage.Workspace -> "Файлы проекта"
     AgentPage.Device -> "Устройство и экран"
     AgentPage.GitHub -> "GitHub"
     AgentPage.Chat -> "Чат"
@@ -816,6 +885,7 @@ private fun pageTitle(page: AgentPage) = when (page) {
 }
 
 private fun pageGlyph(page: AgentPage) = when (page) {
+    AgentPage.Workspace -> "▱"
     AgentPage.Device -> "▯"
     AgentPage.GitHub -> "◇"
     AgentPage.Chat -> "◉"

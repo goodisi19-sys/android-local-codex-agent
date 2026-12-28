@@ -15,6 +15,8 @@ class GitHubClientTest {
     }
     private fun response(status: Int, body: String = "", headers: Map<String, List<String>> = emptyMap()) = GitHubResponse(status, headers, body.toByteArray(StandardCharsets.UTF_8))
 
+    private fun branchResponse(branch: String = "dev", sha: String = "b".repeat(40)) = response(200, """{"ref":"refs/heads/$branch","object":{"type":"commit","sha":"$sha"}}""")
+
     @Test fun readApisAreFixedOriginAndSendBearer() {
         val transport = FakeTransport(
             response(200, "{\"login\":\"hudson\",\"id\":42}"),
@@ -28,7 +30,7 @@ class GitHubClientTest {
     }
 
     @Test fun exactApprovalNeededForBranchCreation() {
-        val transport = FakeTransport(response(200, "{\"object\":{\"sha\":\"abc\"}}"), response(201, "{}"))
+        val transport = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse("main"), response(201, "{}"))
         val repo = RepoRef("owner", "repo")
         val denied = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, transport)
         try { denied.createBranch(repo, "feature/x", "main"); fail("approval required") } catch (_: IllegalArgumentException) {}
@@ -36,8 +38,8 @@ class GitHubClientTest {
         val approvedAction = ApprovedMutation.CreateBranch(repo, "feature/x", "main")
         val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, transport, GitHubApprovalGate { it == approvedAction })
         client.createBranch(repo, "feature/x", "main")
-        assertEquals(2, transport.requests.size)
-        assertEquals("POST", transport.requests[1].method)
+        assertEquals(3, transport.requests.size)
+        assertEquals("POST", transport.requests[2].method)
     }
 
     @Test fun artifactRedirectDoesNotLeakAuthorizationAndRejectsBadHost() {
@@ -59,7 +61,7 @@ class GitHubClientTest {
     }
 
     @Test fun workflowDispatchRequiresExactApproval() {
-        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), response(204))
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse(), response(204))
         val repo = RepoRef("owner", "repo")
         val action = ApprovedMutation.DispatchWorkflow(repo, "build.yml", "dev", emptyMap())
         val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t, GitHubApprovalGate { it == action })
@@ -87,7 +89,7 @@ class GitHubClientTest {
     }
 
     @Test fun workflowDispatchUsesFrozenApprovedInputsAndJsonContentType() {
-        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), response(204))
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse(), response(204))
         val inputs = mutableMapOf("mode" to "approved")
         val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t, GitHubApprovalGate { action ->
             assertEquals(mapOf("mode" to "approved"), (action as ApprovedMutation.DispatchWorkflow).inputs)
@@ -112,9 +114,9 @@ class GitHubClientTest {
 
     @Test fun commitPreviewBindsShaAndBranchAndConsumesOnlyOnce() {
         val hash = "a".repeat(40)
-        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"),
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse(),
             response(200, "{\"type\":\"file\",\"encoding\":\"base64\",\"path\":\"test.txt\",\"sha\":\"$hash\",\"content\":\"b2xk\"}"),
-            response(200, "{\"default_branch\":\"main\"}"), response(200, "{\"commit\":{\"sha\":\"new-sha\"}}"))
+            response(200, "{\"default_branch\":\"main\"}"), branchResponse(), response(200, "{\"commit\":{\"sha\":\"new-sha\"}}"))
         val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
         val prep = client.prepareCommit(RepoRef("owner","repo"), "dev", "test.txt", "new", "Update")
         assertEquals("old", prep.oldContent)
@@ -124,14 +126,14 @@ class GitHubClientTest {
         val body = t.requests.last().body!!.toString(Charsets.UTF_8)
         assertTrue(body.contains(hash)); assertTrue(body.contains("dev"))
         try { client.executeApproved(prep.token); fail("Reused approval") } catch (_: IllegalStateException) {}
-        assertEquals(4, t.requests.size)
+        assertEquals(6, t.requests.size)
     }
 
     @Test fun commitConflictNeverRetriesOrChangesBranch() {
         val hash = "a".repeat(40)
-        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"),
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse(),
             response(200, "{\"type\":\"file\",\"encoding\":\"base64\",\"path\":\"test.txt\",\"sha\":\"$hash\",\"content\":\"b2xk\"}"),
-            response(200, "{\"default_branch\":\"main\"}"), response(409))
+            response(200, "{\"default_branch\":\"main\"}"), branchResponse(), response(409))
         val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
         val prep = client.prepareCommit(RepoRef("owner","repo"), "dev", "test.txt", "new", "Update")
         try { client.executeApproved(prep.token); fail("Conflict accepted") } catch (_: IllegalStateException) {}
@@ -155,7 +157,7 @@ class GitHubClientTest {
         val tree = "b".repeat(40)
         val blob = "c".repeat(40)
         val t = FakeTransport(
-            response(200, "{\"object\":{\"sha\":\"$head\"}}"),
+            branchResponse("feature/x", head),
             response(200, "{\"tree\":{\"sha\":\"$tree\"}}"),
             response(200, """{"truncated":false,"tree":[
                 {"type":"blob","mode":"100644","path":"src/main.kt","sha":"$blob","size":10},
@@ -172,5 +174,42 @@ class GitHubClientTest {
         assertTrue(t.requests[0].url.endsWith("/git/ref/heads/feature%2Fx"))
         assertTrue(t.requests[1].url.endsWith("/git/commits/$head"))
         assertTrue(t.requests[2].url.endsWith("/git/trees/$tree?recursive=1"))
+    }
+
+    @Test fun rejectsAmbiguousBranchNamesAndUnsafePreviewBeforeNetwork() {
+        val t = FakeTransport()
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
+        val repo = RepoRef("owner", "repo")
+        for (branch in listOf("refs/heads/main", "dev//x", "dev/.hidden", "dev/end.lock", "dev/.", "dev/..", "dev.", "@", "a".repeat(40))) {
+            try { client.prepareCommit(repo,branch,"test.txt","new","Update"); fail("Bad branch accepted") } catch (_: IllegalArgumentException) {}
+        }
+        try { client.prepareCommit(repo,"dev","test.txt","token=ghp_abcdefghijklmnopqrstuvwxyz123456","Update"); fail("Secret accepted") } catch (_: IllegalArgumentException) {}
+        try { client.prepareCommit(repo,"dev","test.txt","new\u202e","Update"); fail("Bidi control accepted") } catch (_: IllegalArgumentException) {}
+        assertTrue(t.requests.isEmpty())
+    }
+
+    @Test fun movingBranchInvalidatesReviewedWrite() {
+        val hash = "a".repeat(40)
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse(),
+            response(200, """{"type":"file","encoding":"base64","path":"test.txt","sha":"$hash","content":"b2xk"}"""),
+            response(200, "{\"default_branch\":\"main\"}"), branchResponse(sha = "c".repeat(40)))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
+        val preview = client.prepareCommit(RepoRef("owner","repo"),"dev","test.txt","new","Update")
+        assertEquals("b".repeat(40), preview.branchHeadSha)
+        assertTrue(t.requests[2].url.endsWith("?ref=" + preview.branchHeadSha))
+        try { client.executeApproved(preview.token); fail("Moved branch accepted") } catch (_: IllegalStateException) {}
+        assertTrue(t.requests.none { it.method == "PUT" })
+    }
+
+    @Test fun wrongRefAndExistingSecretAreRejected() {
+        val repo = RepoRef("owner","repo")
+        val tokenProvider = GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }
+        val mismatch = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse("other"))
+        try { GitHubClient(tokenProvider,mismatch).prepareCommit(repo,"dev","test.txt","new","Update"); fail("Wrong ref returned") } catch (_: IllegalArgumentException) {}
+        val encoded = java.util.Base64.getEncoder().encodeToString("ghp_abcdefghijklmnopqrstuvwxyz123456".toByteArray())
+        val hash = "a".repeat(40)
+        val secret = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), branchResponse(),
+            response(200, """{"type":"file","encoding":"base64","path":"test.txt","sha":"$hash","content":"$encoded"}"""))
+        try { GitHubClient(tokenProvider,secret).prepareCommit(repo,"dev","test.txt","new","Update"); fail("Existing secret accepted") } catch (_: IllegalArgumentException) {}
     }
 }

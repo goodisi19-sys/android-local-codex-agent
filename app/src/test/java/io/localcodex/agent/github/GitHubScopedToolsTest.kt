@@ -31,7 +31,7 @@ class GitHubScopedToolsTest {
         val bytes = data.toByteArray()
         val encoded = java.util.Base64.getEncoder().encodeToString(bytes)
         val fake = Fake(
-            """{"object":{"sha":"$head"}}""",
+            """{"ref":"refs/heads/dev","object":{"type":"commit","sha":"$head"}}""",
             """{"tree":{"sha":"$tree"}}""",
             """{"truncated":false,"tree":[{"type":"blob","mode":"100644","path":"src.kt","sha":"$blob","size":${bytes.size}}]}""",
             """{"type":"file","encoding":"base64","path":"src.kt","sha":"$blob","content":"$encoded"}"""

@@ -2,6 +2,7 @@ package io.localcodex.agent.github
 
 import io.localcodex.agent.core.Json
 import io.localcodex.agent.core.JsonValue
+import io.localcodex.agent.core.SecretRedactor
 import io.localcodex.agent.core.asObject
 import io.localcodex.agent.core.asString
 import java.io.ByteArrayOutputStream
@@ -26,19 +27,23 @@ class GitHubClient(
 
     /** Reads current repository/file state and creates an immutable review, not a mutation. */
     fun prepareCommit(repo: RepoRef, branch: String, path: String, content: String, message: String): GitHubMutationPreview.Commit {
-        validateRepo(repo); validatePath(path); requireDevBranch(repo, branch)
-        require(content.isNotEmpty() && content.length <= 8000 && !content.contains('\u0000')) { "Content is empty or exceeds review limit" }
-        require(message.isNotBlank() && message.length <= 300 && message.none { it.isISOControl() }) { "Invalid commit message" }
-        val url = repoPath(repo, "/contents/${encodedPath(path)}?ref=${encQuery(branch)}")
+        validateRepo(repo); validatePath(path); validateBranch(branch)
+        require(isModelReadablePath(path) && SecretRedactor.redact(path) == path) { "Sensitive path forbidden" }
+        require(content.isNotEmpty() && content.length <= 8000 && reviewable(content)) { "Content is empty or exceeds review limit" }
+        require(message.isNotBlank() && message.length <= 300 && reviewable(message) && message.none { it.isISOControl() }) { "Invalid commit message" }
+        require(SecretRedactor.redact(content) == content && SecretRedactor.redact(message) == message) { "Credential-shaped content forbidden" }
+        requireDevBranch(repo, branch)
+        val head = branchSha(repo, branch)
+        val url = repoPath(repo, "/contents/${encodedPath(path)}?ref=$head")
         val response = request("GET", url, null, expected = setOf(200, 404))
         val current = if (response.status == 404) null else decodeFile(Json.parse(response.body.toString(Charsets.UTF_8)))
         val old = current?.let { StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(it.bytes)).toString() }
-        require(old == null || (old.length <= 8000 && !old.contains('\u0000'))) { "Existing file cannot be fully reviewed" }
+        require(old == null || (old.length <= 8000 && reviewable(old) && SecretRedactor.redact(old) == old)) { "Existing file cannot be fully reviewed" }
         require(old != content) { "No changes" }
         require(current == null || current.path == path) { "Unexpected returned file path" }
         require(content.toByteArray(Charsets.UTF_8).toString(Charsets.UTF_8) == content) { "Content is not valid UTF-8" }
         current?.let { require(it.sha.matches(Regex("[0-9a-f]{40}"))) { "Invalid GitHub file SHA" } }
-        return issue(GitHubMutationPreview.Commit(UUID.randomUUID().toString(), repo, branch, path, current?.sha, old, content, message))
+        return issue(GitHubMutationPreview.Commit(UUID.randomUUID().toString(), repo, branch, path, current?.sha, old, content, message, head))
     }
 
     /** Preview branch creation pinned to the current source commit SHA. */
@@ -63,6 +68,7 @@ class GitHubClient(
         check(!cancelled()) { "Operation cancelled" }
         return when (preview) {
             is GitHubMutationPreview.Commit -> {
+                check(branchSha(preview.repo, preview.branch) == preview.branchHeadSha) { "Branch changed; obtain a fresh preview" }
                 val fields = linkedMapOf<String, JsonValue>("message" to Json.str(preview.message), "branch" to Json.str(preview.branch), "content" to Json.str(java.util.Base64.getEncoder().encodeToString(preview.content.toByteArray(Charsets.UTF_8))))
                 preview.baseSha?.let { fields["sha"] = Json.str(it) }
                 check(!cancelled()) { "Operation cancelled" }
@@ -94,10 +100,16 @@ class GitHubClient(
         validateBranch(branch)
         require(branch.lowercase() !in setOf("main", "master")) { "Protected branch" }
         val default = getJson(repoPath(repo, "")).asObject().requiredString("default_branch")
-        require(branch != default) { "Default branch is protected" }
+        require(!branch.equals(default, ignoreCase = true)) { "Default branch is protected" }
     }
-    private fun branchSha(repo: RepoRef, branch: String): String =
-        getJson(repoPath(repo, "/git/ref/heads/${encPath(branch)}")).asObject().getValue("object").asObject().requiredString("sha").also { require(it.matches(Regex("[0-9a-f]{40}"))) { "Invalid GitHub branch SHA" } }
+    private fun branchSha(repo: RepoRef, branch: String): String {
+        validateBranch(branch)
+        val result = getJson(repoPath(repo, "/git/ref/heads/${encPath(branch)}")).asObject()
+        require(result.requiredString("ref") == "refs/heads/$branch") { "Wrong branch returned" }
+        val obj = result.getValue("object").asObject()
+        require(obj.requiredString("type") == "commit") { "Branch is not a commit" }
+        return obj.requiredString("sha").also { require(it.matches(Regex("[0-9a-f]{40}"))) { "Invalid GitHub branch SHA" } }
+    }
 
     fun identity(): GitHubUser = getJson("/user").let { j ->
         val o = j.asObject(); GitHubUser(o.requiredString("login"), o.requiredLong("id"), o.optionalString("name"))
@@ -114,14 +126,14 @@ class GitHubClient(
         validateRepo(repo); validateBranch(newBranch); validateBranch(fromBranch)
         require(newBranch.lowercase() !in setOf("main", "master"))
         approve(ApprovedMutation.CreateBranch(repo, newBranch, fromBranch))
-        val base = getJson(repoPath(repo, "/git/ref/heads/${encPath(fromBranch)}"))
-        val sha = base.asObject().getValue("object").asObject().requiredString("sha")
+        requireDevBranch(repo, newBranch)
+        val sha = branchSha(repo, fromBranch)
         postJson(repoPath(repo, "/git/refs"), Json.obj("ref" to Json.str("refs/heads/$newBranch"), "sha" to Json.str(sha)))
     }
 
     fun file(repo: RepoRef, path: String, ref: String? = null): GitHubFile {
         validateRepo(repo); validatePath(path)
-        ref?.let(::validateBranch)
+        ref?.let { if (!it.matches(Regex("[0-9a-f]{40}"))) validateBranch(it) }
         val suffix = ref?.let { "?ref=${encQuery(it)}" } ?: ""
         return decodeFile(getJson(repoPath(repo, "/contents/${encodedPath(path)}$suffix")))
     }
@@ -172,6 +184,7 @@ class GitHubClient(
         val frozen = freezeInputs(inputs)
         approve(ApprovedMutation.DispatchWorkflow(repo, workflowFile, ref, frozen))
         requireDevBranch(repo, ref)
+        branchSha(repo, ref)
         sendDispatch(repo, workflowFile, ref, frozen)
     }
     private fun sendDispatch(repo: RepoRef, workflowFile: String, ref: String, frozen: Map<String,String>) {
@@ -264,7 +277,7 @@ class GitHubClient(
 
     private fun validatePath(path: String) {
         require(path.isNotBlank() && path.length <= 1024 && !path.startsWith('/') &&
-            path.split('/').none { it == "." || it == ".." || it.isEmpty() || it.any { c -> c.isISOControl() || c == '\\' } }) { "Invalid repository path" }
+            path.split('/').none { it == "." || it == ".." || it.isEmpty() || it.any { c -> c.isISOControl() || c == '\\' || !reviewable(c.toString()) } }) { "Invalid repository path" }
     }
     private fun encodedPath(path: String) = path.split('/').joinToString("/") { encPath(it) }
     private fun validateWorkflow(workflow: String) {
@@ -272,7 +285,7 @@ class GitHubClient(
     }
     private fun freezeInputs(inputs: Map<String,String>): Map<String,String> {
         val frozen = Collections.unmodifiableMap(inputs.toSortedMap())
-        require(frozen.size <= 20 && frozen.all { it.key.matches(Regex("[A-Za-z_][A-Za-z0-9_-]{0,49}")) && it.value.length <= 500 }) { "Invalid workflow inputs" }
+        require(frozen.size <= 20 && frozen.all { it.key.matches(Regex("[A-Za-z_][A-Za-z0-9_-]{0,49}")) && it.value.length <= 500 && reviewable(it.value) && SecretRedactor.redact(it.value) == it.value && SecretRedactor.redact("${it.key}=${it.value}") == "${it.key}=${it.value}" }) { "Invalid workflow inputs" }
         return frozen
     }
 
@@ -288,7 +301,17 @@ class GitHubClient(
         private val REPO_NAME = Regex("[A-Za-z0-9._-]{1,100}")
         private val NAME = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
-        private fun validateBranch(s: String) { require(s.length in 1..200 && !s.startsWith('-') && !s.startsWith('/') && !s.endsWith('/') && !s.contains("..") && !s.contains("@{") && s.none { it.isWhitespace() || it.isISOControl() || it in "~^:?*[\\\\" }) { "Invalid branch/ref" } }
+        private fun reviewable(text: String): Boolean = text.all { c ->
+            (c.code >= 32 || c == '\n' || c == '\r' || c == '\t') &&
+                c.code !in 0x7f..0x9f && c.code !in 0x202a..0x202e && c.code !in 0x2066..0x2069 &&
+                c.code !in setOf(0x200b, 0x200c, 0x200d, 0xfeff)
+        }
+        private fun validateBranch(s: String) {
+            require(s.length in 1..200 && !s.startsWith('-') && !s.startsWith("refs/", ignoreCase = true) &&
+                !s.matches(Regex("[0-9a-fA-F]{40}")) && s != "@" && !s.contains("..") && !s.contains("@{") &&
+                !s.endsWith('.') && reviewable(s) && s.split('/').none { it.isEmpty() || it.startsWith('.') || it.endsWith(".lock", ignoreCase = true) } &&
+                s.none { it.isWhitespace() || it.isISOControl() || it in "~^:?*[\\" }) { "Invalid branch/ref" }
+        }
         private fun encPath(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
         private fun encQuery(s: String) = URLEncoder.encode(s, "UTF-8")
         private fun bounded(body: ByteArray, limit: Int): ByteArray { require(body.size <= limit) { "Download exceeds size limit" }; return body }
@@ -312,7 +335,7 @@ sealed interface GitHubMutationPreview {
     val token: String
     val repo: RepoRef
     val branch: String
-    data class Commit(override val token: String, override val repo: RepoRef, override val branch: String, val path: String, val baseSha: String?, val oldContent: String?, val content: String, val message: String) : GitHubMutationPreview {
+    data class Commit(override val token: String, override val repo: RepoRef, override val branch: String, val path: String, val baseSha: String?, val oldContent: String?, val content: String, val message: String, val branchHeadSha: String) : GitHubMutationPreview {
         override fun toString() = "CommitPreview(repo=$repo, branch=$branch, contents=[redacted])"
     }
     data class Branch(override val token: String, override val repo: RepoRef, override val branch: String, val fromBranch: String, val baseSha: String) : GitHubMutationPreview {

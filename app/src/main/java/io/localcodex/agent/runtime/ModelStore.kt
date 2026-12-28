@@ -138,6 +138,15 @@ class ModelStore(private val directory: File) {
             return target
         } finally { temp.delete() }
     }
+    @Synchronized fun remove(spec: ModelSpec): Boolean {
+        validateSpec(spec)
+        var ok = true
+        for (asset in spec.assets) {
+            val file = File(directory, asset.filename)
+            if (file.exists() && !file.delete()) ok = false
+        }
+        return ok
+    }
     private fun validateSpec(spec: ModelSpec) { require(spec in ModelCatalog.models) { "Unknown model catalog entry" } }
     private fun sha256(file: File, cancelled: () -> Boolean): String {
         val digest = MessageDigest.getInstance("SHA-256")

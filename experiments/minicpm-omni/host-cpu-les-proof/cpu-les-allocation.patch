@@ -1,0 +1,46 @@
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2389,3 +2389,8 @@
+     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
+     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
+ }
++
++// Host-only proof: same CPU allocation semantics, distinct buffer type from default mmap.
++extern "C" ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void) {
++    return ggml_backend_cpu_buffer_from_ptr_type();
++}
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include "ggml.h"
+ #include "ggml-cpp.h"
++extern "C" ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type_alloc_only(void);
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -1423,6 +1424,8 @@
+         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+     }
+ 
++    pimpl->alloc_only_buft.emplace(cpu_dev, ggml_backend_cpu_buffer_type_alloc_only());
++
+     // calculate the split points
+     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
+     std::vector<float> splits(n_devices());
+@@ -1837,6 +1840,7 @@
+     ggml_backend_dev_t dev = tn.bid == -1
+         ? nullptr
+         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
++    if (!dev && tn.bid != -1) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+ 
+     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
+     static const bool disabled = [] {
+@@ -1867,6 +1871,7 @@
+     ggml_backend_dev_t dev = tn.bid == -1
+         ? nullptr
+         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
++    if (!dev && tn.bid != -1) dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+ 
+     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
+     if (it == pimpl->alloc_only_buft.end()) {

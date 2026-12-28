@@ -43,4 +43,40 @@ class GitHubScopedToolsTest {
         assertTrue(fake.requests.first().url.endsWith("/git/ref/heads/dev"))
         assertTrue(fake.requests.last().url.endsWith("/contents/src.kt?ref=$head"))
     }
+
+    @Test fun statusUsesExactDevBranchAndOwnRepositoryOnly() {
+        val fake = Fake(
+            """{"workflow_runs":[
+                {"id":99,"name":"Other branch","head_branch":"main","head_repository":{"full_name":"owner/repo"},"status":"completed","conclusion":"success"},
+                {"id":98,"name":"Fork","head_branch":"dev","head_repository":{"full_name":"other/repo"},"status":"completed","conclusion":"success"},
+                {"id":42,"name":"Build","head_branch":"dev","head_repository":{"full_name":"owner/repo"},"status":"completed","conclusion":"failure"}
+            ]}""",
+            """{"total_count":1,"jobs":[{"id":7,"run_id":42,"name":"Android","status":"completed","conclusion":"failure","steps":[{"number":2,"name":"Compile","status":"completed","conclusion":"failure"}]}]}"""
+        )
+        val result = tool(fake).status()
+        assertTrue(result.contains("Compile"))
+        assertTrue(result.contains("failure"))
+        assertEquals(2,fake.requests.size)
+        assertTrue(fake.requests[0].url.endsWith("/actions/runs?branch=dev&per_page=10&page=1"))
+        assertTrue(fake.requests[1].url.contains("/actions/runs/42/jobs"))
+        assertTrue(fake.requests.none { it.url.contains("/logs") || it.url.contains("/99/") || it.url.contains("/98/") })
+    }
+
+    @Test fun statusDoesNotFetchJobsForWrongBranchAndCapsUtf8() {
+        val wrong = Fake("""{"workflow_runs":[{"id":99,"name":"Other branch","head_branch":"main","head_repository":{"full_name":"owner/repo"},"status":"completed","conclusion":"failure"}]}""")
+        assertTrue(tool(wrong).status().contains("No recent"))
+        assertEquals(1,wrong.requests.size)
+        val label = "Проверка".repeat(22)
+        val jobs = (1..10).joinToString(",") { n ->
+            """{"id":$n,"run_id":42,"name":"$label","status":"completed","conclusion":"failure","steps":[{"number":2,"name":"ghp_abcdefghijklmnopqrstuvwxyz123456","status":"completed","conclusion":"failure"}]}"""
+        }
+        val bounded = Fake(
+            """{"workflow_runs":[{"id":42,"name":"Build","head_branch":"dev","head_repository":{"full_name":"owner/repo"},"status":"completed","conclusion":"failure"}]}""",
+            """{"total_count":10,"jobs":[$jobs]}"""
+        )
+        val result = tool(bounded).status()
+        assertTrue(result.toByteArray(Charsets.UTF_8).size <= 600)
+        assertFalse(result.contains("ghp_"))
+        assertTrue(result.endsWith("[Limited]"))
+    }
 }

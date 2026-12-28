@@ -212,4 +212,59 @@ class GitHubClientTest {
             response(200, """{"type":"file","encoding":"base64","path":"test.txt","sha":"$hash","content":"$encoded"}"""))
         try { GitHubClient(tokenProvider,secret).prepareCommit(repo,"dev","test.txt","new","Update"); fail("Existing secret accepted") } catch (_: IllegalArgumentException) {}
     }
+
+    private fun jobJson(runId: Long = 42, jobId: Long = 7) = """{
+        "total_count":1,"jobs":[{"id":$jobId,"run_id":$runId,"name":"Build",
+        "status":"completed","conclusion":"failure","steps":[
+        {"number":1,"name":"Checkout","status":"completed","conclusion":"success"},
+        {"number":2,"name":"Build ghp_abcdefghijklmnopqrstuvwxyz123456","status":"completed","conclusion":"failure"}]}]}"""
+
+    @Test fun workflowJobsReadSelectedRunAndExposeNamedFailedSteps() {
+        val t = FakeTransport(response(200,jobJson()))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" },t)
+        val result = client.workflowJobs(RepoRef("owner","repo"),42)
+        assertEquals(1L,result.totalCount)
+        val job = result.jobs.single()
+        assertEquals("failure",job.conclusion)
+        assertEquals(2,job.failedSteps.single().number)
+        assertTrue(job.failedSteps.single().name.contains("REDACTED"))
+        assertFalse(job.failedSteps.single().name.contains("ghp_"))
+        assertFalse(result.hasMore)
+        assertEquals("GET", t.requests.single().method)
+        assertTrue(t.requests.single().url.contains("/repos/owner/repo/actions/runs/42/jobs?filter=latest"))
+    }
+
+    @Test fun workflowLogMustBelongToSelectedRun() {
+        val t = FakeTransport(response(200,jobJson()))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" },t)
+        try { client.jobLog(RepoRef("owner","repo"),42,99); fail("Other run job accepted") } catch (_: IllegalArgumentException) {}
+        assertEquals(1,t.requests.size)
+        val t2 = FakeTransport(response(200,jobJson(runId=44)))
+        try { GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" },t2).workflowJobs(RepoRef("owner","repo"),42); fail("Mismatched run accepted") } catch (_: IllegalArgumentException) {}
+    }
+
+    @Test fun workflowLogRedactsAndNeverForwardsPatAcrossRedirect() {
+        val t = FakeTransport(response(200,jobJson()),
+            response(302,headers=mapOf("Location" to listOf("https://pipelines.actions.githubusercontent.com/log?id=private-signature"))),
+            response(200,"log \u001b[31mghp_abcdefghijklmnopqrstuvwxyz123456\u001b[0m"))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" },t)
+        val result = client.jobLog(RepoRef("owner","repo"),42,7)
+        assertEquals("log [REDACTED_TOKEN]",result.text)
+        assertFalse(result.toString().contains(result.text))
+        assertEquals(3,t.requests.size)
+        assertTrue(t.requests[1].url.endsWith("/actions/jobs/7/logs"))
+        assertTrue(t.requests[1].headers.containsKey("Authorization"))
+        assertTrue(t.requests[2].headers.isEmpty())
+        assertEquals(256*1024,t.requests[2].maxResponseBytes)
+    }
+
+    @Test fun workflowLogRejectsUntrustedRedirectAndOversize() {
+        val repo = RepoRef("owner","repo")
+        val provider = GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }
+        val bad = FakeTransport(response(200,jobJson()),response(302,headers=mapOf("Location" to listOf("https://evil.example/log"))))
+        try { GitHubClient(provider,bad).jobLog(repo,42,7); fail("Untrusted redirect accepted") } catch (_: IllegalArgumentException) {}
+        assertEquals(2,bad.requests.size)
+        val large = FakeTransport(response(200,jobJson()),response(200,"x".repeat(256*1024+1)))
+        try { GitHubClient(provider,large).jobLog(repo,42,7); fail("Oversize accepted") } catch (_: IllegalArgumentException) {}
+    }
 }

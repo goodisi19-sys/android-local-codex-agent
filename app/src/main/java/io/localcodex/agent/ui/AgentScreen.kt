@@ -47,6 +47,11 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -86,6 +91,7 @@ data class AgentWorkspaceFile(val path: String, val bytes: Long)
 data class AgentGitHubRepo(val fullName: String, val detail: String)
 data class AgentGitHubArtifact(val id: String, val name: String, val detail: String)
 data class AgentGitHubRun(val id: String, val title: String, val status: String, val detail: String)
+data class AgentGitHubJob(val id: String, val name: String, val status: String, val detail: String, val failedSteps: List<String>)
 data class AgentConfirmation(val title: String, val explanation: String, val confirmLabel: String = "Подтвердить")
 
 /**
@@ -150,6 +156,10 @@ data class AgentUiState(
     val githubDispatchRef: String = "",
     val githubArtifacts: List<AgentGitHubArtifact> = emptyList(),
     val githubSelectedRunId: String? = null,
+    val githubJobs: List<AgentGitHubJob> = emptyList(),
+    val githubJobsStatus: String? = null,
+    val githubJobLog: String? = null,
+    val githubJobLogId: String? = null,
     val githubWriteStatus: String? = null,
     val deviceDetails: List<String> = emptyList(),
     val screenStatus: String = "Предпросмотр не подготовлен",
@@ -213,6 +223,8 @@ data class AgentScreenActions(
     val onGitHubPrepareDispatch: () -> Unit = {},
     val onGitHubSelectRun: (AgentGitHubRun) -> Unit = {},
     val onGitHubDownloadArtifact: (AgentGitHubArtifact) -> Unit = {},
+    val onGitHubJobLog: (AgentGitHubJob) -> Unit = {},
+    val onGitHubClearJobLog: () -> Unit = {},
     val onOpenAccessibilitySettings: () -> Unit = {},
     val onScreenPackageChange: (String) -> Unit = {},
     val onPrepareScreenPreview: () -> Unit = {},
@@ -317,12 +329,25 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
         }
     }
     val listState = rememberLazyListState()
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.text) {
-        if (state.messages.isNotEmpty()) listState.scrollToItem(state.messages.lastIndex)
+    val scrollScope = rememberCoroutineScope()
+    var followLatest by remember { mutableStateOf(true) }
+    val atEnd by remember { derivedStateOf { !listState.canScrollForward } }
+    // Only user scrolling changes follow mode. New replies do not interrupt reading old messages.
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (scrolling, canForward) ->
+            if (scrolling) followLatest = !canForward
+        }
     }
+    LaunchedEffect(state.messages.lastOrNull()?.id, state.messages.lastOrNull()?.text) {
+        if (state.messages.isNotEmpty() && (followLatest || state.messages.last().fromUser)) {
+            listState.scrollToItem(state.messages.size) // final small anchor, not top of long reply
+            followLatest = true
+        }
+    }
+    Box(Modifier.weight(1f).fillMaxWidth()) {
     LazyColumn(
         state = listState,
-        modifier = Modifier.weight(1f).fillMaxWidth().testTag("chat_messages"),
+        modifier = Modifier.fillMaxSize().testTag("chat_messages"),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(if (state.compactBubbles) 7.dp else 12.dp),
     ) {
@@ -360,6 +385,14 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
                 }
             }
         }
+        if(state.messages.isNotEmpty()) item(key = "chat-tail") { Spacer(Modifier.height(2.dp)) }
+    }
+    if (!atEnd && state.messages.isNotEmpty()) {
+        Button(
+            onClick = { scrollScope.launch { listState.scrollToItem(state.messages.size); followLatest=true } },
+            modifier = Modifier.align(Alignment.BottomCenter).padding(6.dp)
+        ) { Text("К последнему сообщению") }
+    }
     }
     Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
     Row(
@@ -686,6 +719,32 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                         Text(run.title, fontWeight = FontWeight.SemiBold)
                         Text(run.status, style = MaterialTheme.typography.labelMedium)
                         Text(run.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            if(state.githubSelectedRunId != null) {
+                item {
+                    Text("Диагностика выбранного запуска", fontWeight = FontWeight.SemiBold)
+                    state.githubJobsStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+                items(state.githubJobs, key = { "job-${it.id}" }) { job ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(job.name, fontWeight = FontWeight.SemiBold)
+                            Text("${job.status} · ${job.detail}", style = MaterialTheme.typography.labelMedium)
+                            job.failedSteps.forEach { step -> Text("Ошибка: $step", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                            TextButton(onClick = { actions.onGitHubJobLog(job) }, enabled = !state.githubBusy && !state.busy && state.confirmation == null) { Text("Показать хвост лога") }
+                        }
+                    }
+                }
+                state.githubJobLog?.let { log ->
+                    item {
+                        Text("Локальный предпросмотр лога №${state.githubJobLogId.orEmpty()}", fontWeight = FontWeight.SemiBold)
+                        Text("В логе могут остаться секреты нестандартного формата. Он не передаётся модели и не сохраняется в истории.", style = MaterialTheme.typography.bodySmall)
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text(log, Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall) }
+                        }
+                        TextButton(onClick = actions.onGitHubClearJobLog) { Text("Скрыть и очистить") }
                     }
                 }
             }

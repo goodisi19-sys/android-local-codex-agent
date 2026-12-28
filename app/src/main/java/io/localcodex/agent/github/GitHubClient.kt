@@ -178,6 +178,82 @@ class GitHubClient(
         return arr.values.map { v -> val r = v.asObject(); WorkflowRun(r.requiredLong("id"), r.requiredString("name"), r.optionalString("status") ?: "unknown", r.optionalString("conclusion"), r.requiredString("html_url")) }
     }
 
+    /** Latest workflow run for exactly this repository's selected branch, never a fork head. */
+    fun latestBranchRun(repo: RepoRef, branch: String): BranchWorkflowRun? {
+        validateRepo(repo); validateBranch(branch)
+        val root = getJson(repoPath(repo, "/actions/runs?branch=${encQuery(branch)}&per_page=10&page=1")).asObject()
+        val runs = (root["workflow_runs"] as? JsonValue.Arr)?.values ?: error("Unexpected GitHub workflow response")
+        for (value in runs.take(10)) {
+            val r = value.asObject()
+            if (r.optionalString("head_branch") != branch) continue
+            val headRepo = (r["head_repository"] as? JsonValue.Obj)?.fields?.optionalString("full_name") ?: continue
+            if (!headRepo.equals("${repo.owner}/${repo.name}", ignoreCase = true)) continue
+            val id = r.requiredLong("id")
+            require(validId(id)) { "Invalid workflow run ID" }
+            return BranchWorkflowRun(id, diagnosticLabel(r.requiredString("name")), diagnosticStatus(r.optionalString("status")),
+                r.optionalString("conclusion")?.let(::diagnosticStatus))
+        }
+        return null
+    }
+
+    /** Read-only Actions diagnostics for an explicitly selected repository/run, latest attempt. */
+    fun workflowJobs(repo: RepoRef, runId: Long, page: Int = 1, perPage: Int = 30): WorkflowJobPage {
+        validateRepo(repo)
+        require(validId(runId) && page in 1..100 && perPage in 1..100) { "Invalid workflow run selection" }
+        val root = getJson(repoPath(repo, "/actions/runs/$runId/jobs?filter=latest&per_page=$perPage&page=$page")).asObject()
+        val values = (root["jobs"] as? JsonValue.Arr)?.values ?: error("Unexpected GitHub jobs response")
+        val total = root.requiredLong("total_count").also { require(it >= 0) }
+        val jobs = values.take(perPage).map { raw ->
+            val j = raw.asObject()
+            val id = j.requiredLong("id")
+            require(validId(id) && j.requiredLong("run_id") == runId) { "Job is not from selected run" }
+            val rawSteps = (j["steps"] as? JsonValue.Arr)?.values.orEmpty()
+            val steps = rawSteps.take(MAX_JOB_STEPS).map { value ->
+                val step = value.asObject()
+                val number = step.requiredLong("number")
+                require(number in 1..1000000) { "Invalid workflow step number" }
+                WorkflowStep(number.toInt(), diagnosticLabel(step.requiredString("name")), diagnosticStatus(step.optionalString("status")), step.optionalString("conclusion")?.let(::diagnosticStatus))
+            }
+            WorkflowJob(repo, runId, id, diagnosticLabel(j.requiredString("name")), diagnosticStatus(j.optionalString("status")),
+                j.optionalString("conclusion")?.let(::diagnosticStatus), steps, rawSteps.size > MAX_JOB_STEPS)
+        }
+        return WorkflowJobPage(repo, runId, page, total, jobs, values.size > perPage || total > (page - 1L) * perPage + jobs.size)
+    }
+
+    /**
+     * Explicit user-only diagnostic. Never auto-call or expose logs to the model. GitHub log text
+     * may contain arbitrary secrets: masking is best effort, not a proof of safety.
+     */
+    fun jobLog(repo: RepoRef, runId: Long, jobId: Long): WorkflowJobLog {
+        validateRepo(repo); require(validId(runId) && validId(jobId)) { "Invalid job selection" }
+        var found = false
+        for (page in 1..5) {
+            val result = workflowJobs(repo, runId, page, 100)
+            if (result.jobs.any { it.id == jobId }) { found = true; break }
+            if (!result.hasMore) break
+        }
+        require(found) { "Job not present in bounded selected-run listing" }
+        val path = repoPath(repo, "/actions/jobs/$jobId/logs")
+        val first = request("GET", path, null, expected = setOf(200, 302), responseLimit = MAX_JOB_LOG_BYTES)
+        val data = if (first.status == 200) first.body else {
+            val location = first.header("Location") ?: error("Missing job log redirect")
+            val target = validateLogUrl(URL(API_BASE + path), location)
+            val redirected = transport.execute(GitHubRequest("GET", target.toString(), emptyMap(), null, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, MAX_JOB_LOG_BYTES))
+            require(redirected.status == 200) { "Job log download failed" }
+            redirected.body
+        }
+        require(data.size <= MAX_JOB_LOG_BYTES) { "Job log too large; use GitHub directly" }
+        val raw = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(data)).toString()
+        require(!raw.contains('\u0000')) { "Binary job log is unsupported" }
+        // Strip common ANSI escape sequences and invisible control characters before masking secrets.
+        val clean = raw.replace(Regex("\u001B\\[[0-?]*[ -/]*[@-~]"), "")
+            .filter { c -> reviewable(c.toString()) }
+        val safe = SecretRedactor.redact(clean)
+        val tail = safe.takeLast(MAX_JOB_LOG_CHARS)
+        return WorkflowJobLog(repo, runId, jobId, tail, safe.length > MAX_JOB_LOG_CHARS)
+    }
+
     /** Workflow dispatch is a write and requires a one-use approval bound to this exact operation. */
     fun dispatchWorkflow(repo: RepoRef, workflowFile: String, ref: String, inputs: Map<String, String> = emptyMap()) {
         validateRepo(repo); validateWorkflow(workflowFile); validateBranch(ref)
@@ -261,13 +337,13 @@ class GitHubClient(
         val response = request("POST", path, Json.stringify(body).toByteArray(StandardCharsets.UTF_8), expected)
         require(response.status in expected) { "GitHub write failed (${response.status})" }
     }
-    private fun request(method: String, path: String, body: ByteArray?, expected: Set<Int> = (200..299).toSet()): GitHubResponse {
+    private fun request(method: String, path: String, body: ByteArray?, expected: Set<Int> = (200..299).toSet(), responseLimit: Int = MAX_API_BYTES): GitHubResponse {
         require(path.startsWith('/') && !path.startsWith("//"))
         val token = tokens.token() ?: error("GitHub token is not configured")
         require(token.length in 20..512 && token.matches(Regex("[A-Za-z0-9_]+"))) { "Invalid GitHub token" }
         val headers = mutableMapOf("Accept" to "application/vnd.github+json", "X-GitHub-Api-Version" to API_VERSION, "Authorization" to "Bearer $token", "User-Agent" to "LocalCodex-Android")
         if (body != null) headers["Content-Type"] = "application/json; charset=utf-8"
-        val response = transport.execute(GitHubRequest(method, API_BASE + path, headers, body, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, MAX_API_BYTES))
+        val response = transport.execute(GitHubRequest(method, API_BASE + path, headers, body, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, responseLimit))
         require(response.status in expected) { "GitHub request failed (${response.status})" }
         return response
     }
@@ -295,6 +371,9 @@ class GitHubClient(
         private const val CONNECT_TIMEOUT_MS = 10_000
         private const val READ_TIMEOUT_MS = 30_000
         private const val MAX_API_BYTES = 8 * 1024 * 1024
+        private const val MAX_JOB_STEPS = 100
+        private const val MAX_JOB_LOG_BYTES = 256 * 1024
+        private const val MAX_JOB_LOG_CHARS = 12_000
         private const val MAX_FILE_B64 = 6 * 1024 * 1024
         const val DEFAULT_ARTIFACT_LIMIT = 50 * 1024 * 1024
         const val MAX_ARTIFACT_LIMIT = 200 * 1024 * 1024
@@ -315,6 +394,20 @@ class GitHubClient(
         private fun encPath(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
         private fun encQuery(s: String) = URLEncoder.encode(s, "UTF-8")
         private fun bounded(body: ByteArray, limit: Int): ByteArray { require(body.size <= limit) { "Download exceeds size limit" }; return body }
+        private fun validId(id: Long): Boolean = id in 1..9_007_199_254_740_991L
+        private fun diagnosticLabel(raw: String): String = SecretRedactor.redact(raw.filter { c ->
+            reviewable(c.toString()) && !c.isISOControl()
+        }).take(180).ifBlank { "(без названия)" }
+        private fun diagnosticStatus(raw: String?): String =
+            raw?.takeIf { it.matches(Regex("[a-z_]{1,32}")) } ?: "unknown"
+        private fun validateLogUrl(base: URL, location: String): URL {
+            val u = URL(base, location)
+            require(u.protocol == "https" && u.userInfo == null && u.port in setOf(-1,443) && u.ref == null) { "Unsafe log redirect" }
+            val host = u.host.lowercase()
+            require(host == "objects.githubusercontent.com" || host == "pipelines.actions.githubusercontent.com" ||
+                host.endsWith(".actions.githubusercontent.com") || host.endsWith(".blob.core.windows.net")) { "Untrusted log redirect host" }
+            return u
+        }
         private fun validateDownloadUrl(base: URL, location: String): URL {
             val u = URL(base, location)
             require(u.protocol == "https" && u.userInfo == null && u.port in setOf(-1, 443)) { "Unsafe artifact redirect" }
@@ -365,6 +458,17 @@ internal fun isModelReadablePath(path: String): Boolean {
 }
 
 data class GitHubFile(val path: String, val sha: String, val bytes: ByteArray)
+data class BranchWorkflowRun(val id: Long, val name: String, val status: String, val conclusion: String?)
+data class WorkflowStep(val number: Int, val name: String, val status: String, val conclusion: String?)
+data class WorkflowJob(val repo: RepoRef, val runId: Long, val id: Long, val name: String, val status: String, val conclusion: String?,
+                       val steps: List<WorkflowStep>, val stepsTruncated: Boolean) {
+    val failedSteps: List<WorkflowStep> get() = steps.filter { it.conclusion in setOf("failure", "timed_out", "action_required", "startup_failure") }
+    override fun toString() = "WorkflowJob(id=$id,status=$status,conclusion=$conclusion,steps=${steps.size})"
+}
+data class WorkflowJobPage(val repo: RepoRef, val runId: Long, val page: Int, val totalCount: Long, val jobs: List<WorkflowJob>, val hasMore: Boolean)
+data class WorkflowJobLog(val repo: RepoRef, val runId: Long, val jobId: Long, val text: String, val truncated: Boolean) {
+    override fun toString() = "WorkflowJobLog(jobId=$jobId,text=[redacted],truncated=$truncated)"
+}
 data class WorkflowRun(val id: Long, val name: String, val status: String, val conclusion: String?, val htmlUrl: String)
 fun interface GitHubTokenProvider { fun token(): String? }
 sealed interface ApprovedMutation {

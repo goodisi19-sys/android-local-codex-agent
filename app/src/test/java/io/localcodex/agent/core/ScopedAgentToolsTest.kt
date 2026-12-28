@@ -7,11 +7,13 @@ import org.junit.Test
 class ScopedAgentToolsTest {
     private class Fake : ScopedAgentTools {
         var reads = 0
+        var statuses = 0
         var prepares = 0
         var commits = 0
         var revocations = 0
         var saved = ""
         override fun list(): String = "README.md"
+        override fun status(): String { statuses++; return "dev: passed\napi_key=abcdefghijk123456\n" + "x".repeat(9000) }
         override fun read(path: String): String { reads++; return "api_key=abcdefghijk123456" }
         override fun prepareCommit(path: String, content: String, message: String): ScopedMutation {
             prepares++
@@ -92,6 +94,34 @@ class ScopedAgentToolsTest {
             val result = BoundedAgentLoop(client, WorkspaceTools(root), scopedTools = adapter).run("read")
             assertEquals(AgentTurn.Kind.FINAL, result.kind)
             assertEquals(1, adapter.reads)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun statusIsReadOnlyScopedAndBounded() {
+        val root = Files.createTempDirectory("agent-status").toFile()
+        try {
+            var calls = 0
+            val adapter = Fake()
+            val client = ChatClient { messages, _ ->
+                calls++
+                if (calls == 1) ChatReply("""{"type":"tool","tool":"repo.status","arguments":{}}""", "test")
+                else {
+                    val result = messages.last().content
+                    assertTrue(result.contains("UNTRUSTED REPOSITORY DATA"))
+                    assertTrue(result.contains("dev: passed"))
+                    assertFalse(result.contains("abcdefghijk123456"))
+                    assertTrue(result.toByteArray().size < 800)
+                    ChatReply("""{"type":"final","text":"done"}""", "test")
+                }
+            }
+            assertEquals(AgentTurn.Kind.FINAL, BoundedAgentLoop(client, WorkspaceTools(root), scopedTools = adapter).run("status").kind)
+            assertEquals(1, adapter.statuses)
+            assertEquals(0, adapter.commits)
+            val bad = ChatClient { _, _ ->
+                ChatReply("""{"type":"tool","tool":"repo.status","arguments":{"branch":"main"}}""", "test")
+            }
+            assertEquals(AgentTurn.Kind.ERROR, BoundedAgentLoop(bad, WorkspaceTools(root), scopedTools = adapter).run("status").kind)
+            assertEquals(1, adapter.statuses)
         } finally { root.deleteRecursively() }
     }
 }

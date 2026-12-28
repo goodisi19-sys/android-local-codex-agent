@@ -25,6 +25,40 @@ class GitHubScopedTools(
             if (listing.truncated || rows.length > 7600) "\n[Listing limited; more files may exist]" else ""
     }
 
+    /** Bounded metadata only, fixed repository and development branch; no log content/URL. */
+    override fun status(): String {
+        val run = client.latestBranchRun(repo, branch) ?: return "No recent workflow run for selected branch."
+        val jobs = client.workflowJobs(repo, run.id, page = 1, perPage = 20)
+        val lines = mutableListOf("Run: ${run.name} | ${run.status}/${run.conclusion ?: "pending"}")
+        val prioritized = jobs.jobs.sortedBy { if (it.failedSteps.isNotEmpty() || it.conclusion == "failure") 0 else 1 }
+        for (job in prioritized) {
+            val detail = "${job.name}: ${job.status}/${job.conclusion ?: "pending"}"
+            lines += detail
+            job.failedSteps.take(3).forEach { lines += "Failed step ${it.number}: ${it.name} (${it.conclusion})" }
+            if (job.stepsTruncated || job.failedSteps.size > 3) lines += "[More steps omitted]"
+        }
+        if (jobs.hasMore) lines += "[More jobs omitted]"
+        return boundedStatus(SecretRedactor.redact(lines.joinToString("\n")))
+    }
+
+    private fun boundedStatus(text: String): String {
+        val budget = 600
+        if (text.toByteArray(Charsets.UTF_8).size <= budget) return text
+        val suffix = "\n[Limited]"
+        val limit = budget - suffix.toByteArray(Charsets.UTF_8).size
+        val result = StringBuilder()
+        var bytes = 0
+        var i = 0
+        while (i < text.length) {
+            val count = Character.charCount(text.codePointAt(i))
+            val part = text.substring(i, i + count)
+            val size = part.toByteArray(Charsets.UTF_8).size
+            if (bytes + size > limit) break
+            result.append(part); bytes += size; i += count
+        }
+        return result.toString() + suffix
+    }
+
     override fun read(path: String): String {
         checkPath(path, mutation = false)
         val listing = client.listFiles(repo, branch, 500)

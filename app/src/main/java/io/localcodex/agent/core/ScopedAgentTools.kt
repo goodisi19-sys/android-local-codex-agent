@@ -7,6 +7,8 @@ package io.localcodex.agent.core
  */
 interface ScopedAgentTools {
     fun list(): String
+    /** Selected branch status summary only; do not return workflow logs or secrets. */
+    fun status(): String = "Repository status is unavailable in this adapter."
     fun read(path: String): String
     fun prepareCommit(path: String, content: String, message: String): ScopedMutation
     fun prepareDispatch(workflow: String): ScopedMutation

@@ -181,8 +181,8 @@ class MainActivity : ComponentActivity() {
                     onGitHubAgentEnabled = { enabled -> if(!state.busy && !state.embeddedLoading && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
                     onGitHubConnect = { credential -> connectGithub(credential) },
                     onGitHubTest = { connectGithub(null) },
-                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
-                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null); githubRuns() } },
+                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
+                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null); githubRuns() } },
                     onGitHubRefreshRuns = { githubRuns() },
                     onGitHubFilePathChange = { state = state.copy(githubFilePath=it,githubFileText=null) },
                     onGitHubReadFile = { githubFile() },
@@ -199,6 +199,8 @@ class MainActivity : ComponentActivity() {
                     onGitHubPrepareDispatch = { prepareGithubDispatch() },
                     onGitHubSelectRun = { row -> githubArtifacts(row.id) },
                     onGitHubDownloadArtifact = { row -> downloadGithubArtifact(row.id) },
+                    onGitHubJobLog = { row -> githubJobLog(row.id) },
+                    onGitHubClearJobLog = { state=state.copy(githubJobLog=null,githubJobLogId=null) },
                     onOpenAccessibilitySettings = { VisibleScreenPreviewService.openAccessibilitySettings(this@MainActivity) },
                     onScreenPackageChange = { VisibleScreenPreviewService.clearSelection(); state = state.copy(screenPackage=it,screenPreview=null,screenStatus="Предпросмотр не подготовлен") },
                     onPrepareScreenPreview = { val ok = VisibleScreenPreviewService.prepareManualPreview(state.screenPackage.trim()); state = state.copy(screenStatus=if(ok) "Откройте выбранное приложение и нажмите системную кнопку специальных возможностей в течение 60 сек." else "Сервис недоступен либо выбранное приложение не разрешено.",screenPreview=null) },
@@ -285,10 +287,31 @@ class MainActivity : ComponentActivity() {
     private fun githubArtifacts(runId:String) {
         val repo=selectedRepo() ?: return; val id=runId.toLongOrNull() ?: return
         if(state.githubBusy || state.busy || state.confirmation!=null || exportSource!=null || importInFlight) return
-        state=state.copy(githubBusy=true,githubSelectedRunId=runId,githubArtifacts=emptyList())
+        if(state.githubRuns.none{it.id==runId}) return
+        state=state.copy(githubBusy=true,githubSelectedRunId=runId,githubArtifacts=emptyList(),githubJobs=emptyList(),githubJobsStatus="Получение статуса этапов…",githubJobLog=null,githubJobLogId=null)
         uiScope.launch {
-            val result=withContext(Dispatchers.IO) { runCatching { githubMutations.artifacts(repo,id) } }
-            state=state.copy(githubBusy=false,githubArtifacts=result.getOrNull()?.filter{!it.expired}?.map{AgentGitHubArtifact(it.id.toString(),it.name,"${it.sizeBytes / 1024 / 1024} МБ")}.orEmpty(),githubWriteStatus=if(result.isSuccess) "Артефакты получены" else "Не удалось получить артефакты")
+            val (result,jobs)=withContext(Dispatchers.IO) {
+                runCatching { githubMutations.artifacts(repo,id) } to runCatching { githubMutations.workflowJobs(repo,id) }
+            }
+            if(selectedRepo()!=repo || state.githubSelectedRunId!=runId) { state=state.copy(githubBusy=false); return@launch }
+            val page=jobs.getOrNull()
+            state=state.copy(githubBusy=false,githubArtifacts=result.getOrNull()?.filter{!it.expired}?.map{AgentGitHubArtifact(it.id.toString(),it.name,"${it.sizeBytes / 1024 / 1024} МБ")}.orEmpty(),
+                githubJobs=page?.jobs?.map { job -> AgentGitHubJob(job.id.toString(),job.name,job.status,job.conclusion.orEmpty(),job.failedSteps.map{step -> "${step.number}. ${step.name}: ${step.conclusion.orEmpty()}"}) }.orEmpty(),
+                githubJobsStatus=if(page==null) "Не удалось получить этапы" else "Показано ${page.jobs.size} из ${page.totalCount} задач запуска",
+                githubWriteStatus=if(result.isSuccess) "Артефакты получены" else "Не удалось получить артефакты")
+        }
+    }
+    private fun githubJobLog(jobId:String) {
+        val repo=selectedRepo() ?: return
+        val runId=state.githubSelectedRunId?.toLongOrNull() ?: return
+        val id=jobId.toLongOrNull() ?: return
+        if(state.githubBusy || state.busy || state.confirmation!=null || state.githubJobs.none{it.id==jobId}) return
+        state=state.copy(githubBusy=true,githubJobLog=null,githubJobLogId=jobId)
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){runCatching{githubMutations.jobLog(repo,runId,id)}}
+            if(selectedRepo()!=repo || state.githubSelectedRunId!=runId.toString() || state.githubJobLogId!=jobId) { state=state.copy(githubBusy=false); return@launch }
+            val log=result.getOrNull()
+            state=state.copy(githubBusy=false,githubJobLog=log?.let{ if(it.truncated) "[Ограниченный хвост лога]\n"+it.text else it.text } ?: "Лог недоступен или превышает ограничение загрузки.",githubJobLogId=jobId)
         }
     }
     private fun downloadGithubArtifact(artifactId:String) {
@@ -314,7 +337,10 @@ class MainActivity : ComponentActivity() {
         state=state.copy(githubBusy=true)
         uiScope.launch {
             val result=withContext(Dispatchers.IO) { runCatching { GitHubClient(githubTokens).workflowRuns(repo) } }
-            state=state.copy(githubBusy=false,githubRuns=result.getOrNull()?.map { AgentGitHubRun(it.id.toString(), it.name,it.status,it.conclusion.orEmpty()) }.orEmpty(),githubStatus=if(result.isSuccess) "GitHub Actions: данные получены" else "Ошибка чтения Actions")
+            val runs=result.getOrNull()?.map { AgentGitHubRun(it.id.toString(), it.name,it.status,it.conclusion.orEmpty()) }.orEmpty()
+            if(selectedRepo()!=repo) { state=state.copy(githubBusy=false); return@launch }
+            state=state.copy(githubBusy=false,githubRuns=runs,githubStatus=if(result.isSuccess) "GitHub Actions: данные получены" else "Ошибка чтения Actions",
+                githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null,githubArtifacts=emptyList())
         }
     }
     private fun githubFile() {

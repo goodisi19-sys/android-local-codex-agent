@@ -59,6 +59,14 @@ class WorkspaceTools(private val root: File, private val gate: ConfirmationGate 
     private val canonicalRoot = root.canonicalFile
     init { require(canonicalRoot.exists() && canonicalRoot.isDirectory) { "Workspace directory must exist" } }
 
+    private val discovery = WorkspaceDiscovery(canonicalRoot)
+
+    @Synchronized fun list(directory: String = "", cancelled: () -> Boolean = { false }): ToolResult.Text =
+        ToolResult.Text(discovery.list(directory, cancelled))
+
+    @Synchronized fun search(directory: String, query: String, cancelled: () -> Boolean = { false }): ToolResult.Text =
+        ToolResult.Text(discovery.search(directory, query, cancelled))
+
     @Synchronized fun execute(action: WorkspaceAction): ToolResult {
         val target = validate(action)
         return if (action is WorkspaceAction.Read) {
@@ -165,8 +173,8 @@ class WorkspaceTools(private val root: File, private val gate: ConfirmationGate 
 
     private fun resolve(relative: String, forWrite: Boolean): File {
         require(relative.isNotBlank() && !File(relative).isAbsolute && relative.length <= 512) { "Path must be relative to workspace" }
-        val rawParts = relative.replace('\\', '/').split('/')
-        require(rawParts.none { it.isBlank() || it.startsWith(".") || !reviewable(it) || it.any { c -> c.code < 32 } }) { "Invalid or hidden workspace path" }
+        val rawParts = relative.split('/')
+        require(rawParts.all { WorkspacePathPolicy.allowedPart(it) }) { "Invalid, hidden or credential workspace path" }
         var candidate = canonicalRoot
         for (part in rawParts) {
             candidate = File(candidate, part)

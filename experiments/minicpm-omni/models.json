@@ -1,0 +1,25 @@
+{
+  "schema": "localcodex-omni-experiment-models-v1",
+  "models": [
+    {
+      "id": "MiniCPM5-2B-Q4_K_M",
+      "repo": "openbmb/MiniCPM5-2B-GGUF",
+      "revision": "8ad02b786ab81e33d465e1c80562640c55ab2877",
+      "architecture": "llama",
+      "file": "MiniCPM5-2B-Q4_K_M.gguf",
+      "sha256": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
+      "size": 1561318368,
+      "status": "metadata_verified_not_device_tested"
+    },
+    {
+      "id": "MiniCPM5-15B-A2.5B-Q3_gud-LCO",
+      "repo": "openbmb/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF",
+      "revision": "14ca103cf45a13b7d4bc0be0bf1958e907a40821",
+      "architecture": "minicpm5_moe",
+      "file": "MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf",
+      "sha256": "eaf2ebe86871055a18785b2dc2ab57879db6da36bf6d01bf0a5742aef5870e17",
+      "size": 6819610624,
+      "status": "metadata_verified_heavy_experiment_disabled_until_device_preflight"
+    }
+  ]
+}

@@ -107,7 +107,8 @@ class EmbeddedGenieX private constructor(
     val contextTokens: Int,
     private val thermalBeforeLoad: Int?,
     private val modelSha256: String,
-    private val modelBytes: Long
+    private val modelBytes: Long,
+    private val lease: RuntimeLease.Lease
 ) : ChatClient, Closeable {
     private var closed = false
     private data class TimedReply(val reply: ChatReply, val wallMs: Long, val ttftMs: Long?, val nativeProfile: NativeProfile)
@@ -185,7 +186,7 @@ class EmbeddedGenieX private constructor(
         if (closed) return
         llm.close()
         closed = true
-        synchronized(activeLock) { if (active === this) active = null }
+        lease.release()
     }
 
     companion object {
@@ -194,18 +195,14 @@ class EmbeddedGenieX private constructor(
                 (context.getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus
             }.getOrNull() else null
 
-        private val activeLock = Any()
-        private var active: EmbeddedGenieX? = null
-        private var opening = false
 
         /** Only one embedded context may exist process-wide. Close before switching model/backend. */
         fun open(context: Context, store: ModelStore, spec: ModelSpec = ModelCatalog.qwen15b,
                  backend: ComputeBackend = ComputeBackend.CPU): EmbeddedGenieX = runBlocking(Dispatchers.IO) {
             require(spec.canLoad) { spec.reason }
-            synchronized(activeLock) {
-                check(active == null && !opening) { "Close the previous embedded model first" }
-                opening = true
-            }
+            val lease = RuntimeLease.acquire("GenieX")
+            var created: LlmWrapper? = null
+            var transferred = false
             try {
                 val file = store.verifiedModel(spec) ?: error("Download and verify the model first")
                 val memory = RuntimeRamGuard.read(context)
@@ -219,8 +216,14 @@ class EmbeddedGenieX private constructor(
                     config = ModelConfig(nCtx = chosenContext, nThreads = 4, nThreadsBatch = 4, nGpuLayers = if (backend == ComputeBackend.CPU) 0 else -1),
                     runtime_id = "llama_cpp", compute_unit = backend.sdkAlias
                 )).build().getOrThrow()
-                EmbeddedGenieX(llm, spec.id, backend, (System.nanoTime() - started)/1_000_000L, memory.availableBytes, chosenContext, loadThermal, spec.sha256, spec.totalBytes).also { synchronized(activeLock) { active = it } }
-            } finally { synchronized(activeLock) { opening = false } }
+                created = llm
+                EmbeddedGenieX(llm, spec.id, backend, (System.nanoTime() - started)/1_000_000L, memory.availableBytes, chosenContext, loadThermal, spec.sha256, spec.totalBytes, lease).also { transferred = true }
+            } finally {
+                if (!transferred) {
+                    // If SDK returned a native handle, release only after successful destruction.
+                    if (created == null || runCatching { created!!.close() }.isSuccess) lease.release()
+                }
+            }
         }
     }
 }

@@ -23,7 +23,21 @@ jobs:
           sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           manager="$(find "$sdk_root/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
           test -x "$manager"
-          "$manager" --sdk_root="$sdk_root" 'platforms;android-35' 'build-tools;35.0.0'
+          "$manager" --sdk_root="$sdk_root" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;27.0.12077973' 'cmake;3.22.1'
+      - name: Build pinned Omni ARM64 worker
+        shell: bash
+        run: |
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_NDK_ROOT="$sdk_root/ndk/27.0.12077973"
+          export CMAKE_ROOT="$sdk_root/cmake/3.22.1"
+          export OMNI_SOURCE="$RUNNER_TEMP/omni-source"
+          export OMNI_BUILD="$RUNNER_TEMP/omni-build"
+          bash experiments/minicpm-omni/fetch-source.sh
+          export OMNI_SOURCE_ARCHIVE_COMMIT="$(cat "$OMNI_SOURCE/.verified-archive-commit")"
+          BUILD_JOBS=2 bash experiments/minicpm-omni/build.sh
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          "$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all "$OMNI_BUILD/omni-worker" -o app/src/main/jniLibs/arm64-v8a/liblocalcodex_omni_worker.so
+          sha256sum app/src/main/jniLibs/arm64-v8a/liblocalcodex_omni_worker.so
       - name: Build, test and lint
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
       - uses: actions/upload-artifact@v4

@@ -54,6 +54,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -122,6 +124,10 @@ data class AgentUiState(
     val embeddedBackend: String = "CPU",
     val benchmarking: Boolean = false,
     val autoRouting: Boolean = false,
+    val omniProbeStatus: String = "Отдельный runtime Omni не проверен",
+    val omniProven: Boolean = false,
+    val omni2bVerified: Boolean = false,
+    val omniProbing: Boolean = false,
     val routingStatus: String = "Автовыбор использует только установленные профили, прошедшие реальные тесты.",
     val benchmarkSummary: String? = null,
     val githubBusy: Boolean = false,
@@ -159,6 +165,7 @@ data class AgentUiState(
 data class AgentScreenActions(
     val onPageChange: (AgentPage) -> Unit = {},
     val onDraftChange: (String) -> Unit = {},
+    val onVoiceInput: () -> Unit = {},
     val onSend: (String) -> Unit = {},
     val onStop: () -> Unit = {},
     val onPauseResume: () -> Unit = {},
@@ -181,6 +188,9 @@ data class AgentScreenActions(
     val onEmbeddedBackendChange: (String) -> Unit = {},
     val onBenchmarkEmbedded: () -> Unit = {},
     val onAutoRoutingChange: (Boolean) -> Unit = {},
+    val onProbeOmni: () -> Unit = {},
+    val onLoadOmni: () -> Unit = {},
+    val onTestOmni: () -> Unit = {},
     val onClearChat: () -> Unit = {},
     val onGitHubAgentEnabled: (Boolean) -> Unit = {},
     val onGitHubConnect: (String) -> Unit = {},
@@ -363,13 +373,18 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
             modifier = Modifier.weight(1f).testTag("chat_input"),
             placeholder = { Text("Сообщение…") },
             shape = RoundedCornerShape(22.dp),
-            maxLines = 5,
+            maxLines = 4,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { if (state.draft.isNotBlank() && !state.busy) actions.onSend(state.draft) }),
+            keyboardActions = KeyboardActions(onSend = { if (state.draft.isNotBlank() && !state.busy && !state.embeddedLoading && !state.testingApi && !state.githubBusy && !state.benchmarking && state.confirmation==null) actions.onSend(state.draft) }),
         )
+        androidx.compose.material3.IconButton(
+            onClick = actions.onVoiceInput,
+            enabled = !state.busy && !state.embeddedLoading && !state.omniProbing,
+            modifier = Modifier.padding(bottom = 5.dp).size(48.dp).semantics { contentDescription = "Голосовой ввод" }
+        ) { Text("🎙", style = MaterialTheme.typography.titleLarge) }
         Button(
             onClick = { if (state.draft.isNotBlank() && !state.busy) actions.onSend(state.draft) },
-            enabled = state.draft.isNotBlank() && !state.busy,
+            enabled = state.draft.isNotBlank() && !state.busy && !state.embeddedLoading && !state.testingApi && !state.githubBusy && !state.benchmarking && state.confirmation==null,
             modifier = Modifier.padding(bottom = 4.dp).height(52.dp),
             shape = CircleShape,
         ) { Text("➤", style = MaterialTheme.typography.titleMedium) }
@@ -417,9 +432,22 @@ private fun TaskDetailsPage(task: AgentTaskRow?, actions: AgentScreenActions) {
 private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
     val clipboard = LocalClipboardManager.current
     val selectedOption = state.modelOptions.firstOrNull { it.id == state.embeddedModelId }
+    val omni2b = selectedOption?.id == "minicpm5-2b-q4_k_m"
+    val omniLco = selectedOption?.id == "minicpm5-15b-a2.5b-q3-gud-lco"
+    val canExperiment = state.runtimeMode == AgentRuntimeMode.Embedded && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking && !state.omniProbing && !state.testingApi && !state.githubBusy && state.confirmation==null
+    var omniReview by remember { mutableStateOf<AgentModelOption?>(null) }
+    omniReview?.let { option ->
+        AlertDialog(
+            onDismissRequest = { omniReview = null },
+            title = { Text("Экспериментальная загрузка LCO") },
+            text = { Text("Модель ${option.label} использует около %.2f ГБ только для файла весов. Запуск на CPU может потребовать значительный объём памяти и вызвать завершение приложения Android. Результат проверки 2B не доказывает совместимость LCO. Продолжить только после проверки доступной памяти вычислительным ядром?".format(option.bytes / 1e9)) },
+            confirmButton = { Button(onClick = { omniReview = null; if (selectedOption == option && canExperiment && state.omniProven && state.omni2bVerified && state.embeddedInstalled) actions.onLoadOmni() }, enabled = selectedOption == option && canExperiment && state.omniProven && state.omni2bVerified && state.embeddedInstalled) { Text("Начать эксперимент") } },
+            dismissButton = { TextButton(onClick = { omniReview = null }) { Text("Отмена") } }
+        )
+    }
     var downloadReview by remember { mutableStateOf<AgentModelOption?>(null) }
     var removeReview by remember { mutableStateOf<AgentModelOption?>(null) }
-    removeReview?.let { option -> AlertDialog(onDismissRequest={removeReview=null},title={Text("Удалить скачанные веса?")},text={Text("Будут удалены только файлы ${option.label}, их можно скачать повторно.")},confirmButton={TextButton(onClick={ removeReview=null; if(selectedOption==option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking) actions.onRemoveModel() }){Text("Удалить")}},dismissButton={TextButton(onClick={removeReview=null}){Text("Отмена")}}) }
+    removeReview?.let { option -> AlertDialog(onDismissRequest={removeReview=null},title={Text("Удалить скачанные веса?")},text={Text("Будут удалены только файлы ${option.label}, их можно скачать повторно.")},confirmButton={TextButton(onClick={ removeReview=null; if(selectedOption==option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking && !state.omniProbing) actions.onRemoveModel() }){Text("Удалить")}},dismissButton={TextButton(onClick={removeReview=null}){Text("Отмена")}}) }
     downloadReview?.let { option ->
         AlertDialog(
             onDismissRequest = { downloadReview = null },
@@ -436,8 +464,8 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
             confirmButton = {
                 Button(onClick = {
                     downloadReview = null
-                    if (selectedOption == option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking) actions.onDownloadModel()
-                }, enabled = selectedOption == option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking) { Text("Скачать") }
+                    if (selectedOption == option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking && !state.omniProbing) actions.onDownloadModel()
+                }, enabled = selectedOption == option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking && !state.omniProbing) { Text("Скачать") }
             },
             dismissButton = { TextButton(onClick = { downloadReview = null }) { Text("Отмена") } }
         )
@@ -445,7 +473,7 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
     LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Text("Способ запуска", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            val canChange = !state.busy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking
+            val canChange = !state.busy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking && !state.omniProbing
             Row(verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = state.runtimeMode == AgentRuntimeMode.Embedded, enabled = canChange, onClick = { actions.onRuntimeModeChange(AgentRuntimeMode.Embedded) })
                 Column { Text("Встроенная модель", style = MaterialTheme.typography.titleMedium); Text("Запуск на устройстве", style = MaterialTheme.typography.bodySmall) }
@@ -463,7 +491,7 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                             Text("Автовыбор по измерениям", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                             Text("Только установленные профили с пройденными реальными тестами", style = MaterialTheme.typography.bodySmall)
                         }
-                        Switch(checked = state.autoRouting, onCheckedChange = actions.onAutoRoutingChange, enabled = !state.busy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking)
+                        Switch(checked = state.autoRouting, onCheckedChange = actions.onAutoRoutingChange, enabled = !state.busy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking && !state.omniProbing)
                     }
                     Text(state.routingStatus, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                 }
@@ -473,7 +501,7 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Локальная модель", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                    val selectable = !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking
+                    val selectable = !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking && !state.omniProbing && !state.testingApi && !state.githubBusy && state.confirmation==null
                     Text("Веса не входят в APK и скачиваются отдельно по выбранной ссылке.", style = MaterialTheme.typography.bodySmall)
                     if (state.modelOptions.isEmpty()) Text("Каталог моделей не получен.")
                     state.modelOptions.forEach { option ->
@@ -521,15 +549,31 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                         Button(
                             onClick = { selectedOption?.let { option -> if (option.canLoad) actions.onDownloadModel() else downloadReview = option } },
                             enabled = selectable && selectedOption != null && selectedOption.bytes > 0L && selectedOption.source.isNotBlank()
-                        ) { Text("Скачать модель (%.2f ГБ)".format((selectedOption?.bytes ?: 0L) / 1_000_000_000.0)) }
+                        ) { Text(if(state.modelDownloadedBytes>0) "Продолжить загрузку" else "Скачать модель (%.2f ГБ)".format((selectedOption?.bytes ?: 0L) / 1_000_000_000.0)) }
+                        Text("Открытый источник · докачка · проверка SHA-256.", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick={ removeReview=selectedOption },enabled=selectable && selectedOption!=null) { Text("Очистить файлы модели") }
                     } else {
                         if (selectedOption?.canLoad == true) {
                             if (state.embeddedReady) StatePill("Выбранная модель готова к работе")
                             else Button(onClick = actions.onLoadEmbeddedModel, enabled = selectable && state.runtimeMode == AgentRuntimeMode.Embedded) { Text("Загрузить в память") }
                         } else {
-                            StatePill("Файл загружен · запуск недоступен")
+                            StatePill(if ((omni2b || omniLco) && state.embeddedReady) "Omni · модель загружена" else if (omni2b) "Файл подтверждён · эксперимент ниже" else "Файл загружен · запуск недоступен")
                         }
                         OutlinedButton(onClick={ removeReview=selectedOption },enabled=selectable && selectedOption!=null) { Text("Удалить скачанную модель") }
+                    }
+                    if (omni2b) {
+                        Divider()
+                        Text("Отдельный эксперимент llama.cpp-omni · CPU", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Проверка runtime без весов не подтверждает инференс. Штатный GenieX для этой модели остаётся недоступным.", style = MaterialTheme.typography.bodySmall)
+                        Text(state.omniProbeStatus, style = MaterialTheme.typography.bodyMedium)
+                        OutlinedButton(onClick = actions.onProbeOmni, enabled = canExperiment && !state.embeddedReady) { Text(if (state.omniProbing) "Проверка…" else "Проверить runtime без модели") }
+                        if (state.omniProbing) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Button(
+                            onClick = { if (omniLco) omniReview = selectedOption else actions.onLoadOmni() },
+                            enabled = canExperiment && !state.embeddedReady && state.omniProven && state.embeddedInstalled && (!omniLco || state.omni2bVerified)
+                        ) { Text("Экспериментальная загрузка в память") }
+                        if (omniLco && !state.omni2bVerified && !state.embeddedReady) Text("Сначала требуется подтверждённый физический тест инференса MiniCPM5 2B.", style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = actions.onTestOmni, enabled = canExperiment && state.omniProven && state.embeddedInstalled && state.embeddedReady) { Text("Проверить фактический инференс") }
                     }
                     OutlinedButton(onClick = actions.onBenchmarkEmbedded, enabled = selectedOption?.canLoad == true && state.embeddedReady && selectable && state.runtimeMode == AgentRuntimeMode.Embedded) {
                         Text(if (state.benchmarking) "Измерение…" else "Проверить скорость и качество")
@@ -842,6 +886,7 @@ private fun SettingsPage(state: AgentUiState, actions: AgentScreenActions) {
         Button(onClick = actions.onTestApi, enabled = validEndpoint && !state.testingApi && !state.busy) { Text(if (state.testingApi) "Проверка…" else "Проверить API") }
         Divider()
         Text("Внешний вид", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        Text("Голосовой ввод: микрофон открывает системное распознавание Android (может использовать интернет). Распознанный текст появится в черновике, без автоматической отправки.", style = MaterialTheme.typography.bodySmall)
         SettingRow("Тёмная тема", "Системная тема приложения", state.darkTheme) { actions.onThemeChange(it) }
         SettingRow("Компактные сообщения", "Больше переписки помещается на экране", state.compactBubbles) { actions.onCompactChange(it) }
         var showClearChat by remember { mutableStateOf(false) }

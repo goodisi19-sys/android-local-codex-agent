@@ -9,6 +9,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import android.provider.OpenableColumns
+import android.speech.RecognizerIntent
+import android.content.Intent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -50,9 +52,41 @@ class MainActivity : ComponentActivity() {
     private lateinit var githubMutations: GitHubClient
     private var githubPending: GitHubMutationPreview? = null
     @Volatile private var embedded: EmbeddedGenieX? = null
+    @Volatile private var omni: OmniWorkerClient? = null
+    private var omniEvidence: OmniSmokeEvidence? = null
+    private val destroying = AtomicBoolean(false)
+    private val runtimeLock = Any()
+    private fun detachOmni(): OmniWorkerClient? = synchronized(runtimeLock) { omni.also { omni=null } }
+    private fun detachGenieX(): EmbeddedGenieX? = synchronized(runtimeLock) { embedded.also { embedded=null } }
+    private fun adoptGenieX(value: EmbeddedGenieX): Boolean {
+        val accepted=synchronized(runtimeLock) { if(destroying.get() || embedded!=null || omni!=null) false else { embedded=value; true } }
+        if(!accepted) value.close()
+        return accepted
+    }
+    private fun adoptOmni(value: OmniWorkerClient): Boolean {
+        val accepted=synchronized(runtimeLock) { if(destroying.get() || embedded!=null || omni!=null) false else { omni=value; true } }
+        if(!accepted) value.close()
+        return accepted
+    }
     private var downloadStop = AtomicBoolean(false)
     private data class Pending(val token: String, val loop: BoundedAgentLoop)
 
+    private val voicePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if(result.resultCode==RESULT_OK && !state.busy) {
+            val text=result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if(!text.isNullOrBlank()) state=state.copy(draft=if(state.draft.isBlank())text else state.draft+" "+text)
+        }
+    }
+    private fun startVoiceInput() {
+        if(state.busy || state.confirmation!=null || state.embeddedLoading)return
+        val intent=Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply{
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE,"ru-RU")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true)
+            putExtra(RecognizerIntent.EXTRA_PROMPT,"Продиктуйте сообщение")
+        }
+        runCatching{voicePicker.launch(intent)}.onFailure{append("Системный голосовой ввод недоступен.",false,persist=false)}
+    }
     private val importPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if(uri==null) { importInFlight=false; return@registerForActivityResult }
         uiScope.launch {
@@ -110,7 +144,7 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             val other=ModelCatalog.models.filter{it.canLoad && it.id!=state.embeddedModelId}
             for(spec in other) {
-                val valid=withContext(Dispatchers.IO){runCatching{ modelStore.verifiedModel(spec)!=null }.getOrDefault(false)}
+                val valid=withContext(Dispatchers.IO){runCatching{ modelStore.verifiedModel(spec,destroying::get)!=null }.getOrDefault(false)}
                 if(valid) verifiedSpecs.add(spec.id)
             }
         }
@@ -120,6 +154,7 @@ class MainActivity : ComponentActivity() {
                 AgentScreen(state, AgentScreenActions(
                     onPageChange = { state = state.copy(page = it) },
                     onDraftChange = { state = state.copy(draft = it) },
+                    onVoiceInput = { startVoiceInput() },
                     onSend = { send(it) },
                     onStop = { stop() },
                     onPauseResume = { if(state.busy && state.pauseAvailable) { val pause=!pauseFlag.get(); pauseFlag.set(pause); state=state.copy(paused=pause,activeTaskTitle=if(pause)"Пауза после текущего шага" else "Локальный запрос") } },
@@ -131,15 +166,18 @@ class MainActivity : ComponentActivity() {
                     onEndpointChange = { state = state.copy(endpoint = it, backendStatus = "Локальный сервер не проверен"); prefs.edit().putString("endpoint",it).apply() },
                     onModelIdChange = { state = state.copy(modelId = it, backendStatus = "Локальный сервер не проверен"); prefs.edit().putString("model",it).apply() },
                     onTestApi = { testApi() },
-                    onRuntimeModeChange = { state = state.copy(runtimeMode = it) },
+                    onRuntimeModeChange = { if(!state.busy && !state.embeddedLoading && !state.benchmarking && !state.testingApi && state.confirmation==null) state = state.copy(runtimeMode = it) },
                     onDownloadModel = { downloadModel() },
                     onAutoRoutingChange = { enabled -> if(!state.busy && !state.embeddedLoading && !state.benchmarking && !state.downloadingModel) { state=state.copy(autoRouting=enabled,routingStatus=if(enabled) "Автовыбор только по подтверждённым тестам" else "Ручной выбор");prefs.edit().putBoolean("autoRouting",enabled).apply() } },
                     onRemoveModel = { removeModel() },
                     onCancelDownload = { downloadStop.set(true); state = state.copy(embeddedStatus = "Остановка загрузки…") },
                     onLoadEmbeddedModel = { loadEmbedded() },
-                    onEmbeddedModelChange = { id -> if(ModelCatalog.models.any { it.id==id }) { prefs.edit().putString("embeddedModel",id).apply(); changeEmbedded(id,state.embeddedBackend) } },
-                    onEmbeddedBackendChange = { name -> if(name in setOf("CPU","GPU")) { prefs.edit().putString("embeddedBackend",name).apply(); changeEmbedded(state.embeddedModelId,name) } },
+                    onEmbeddedModelChange = { id -> if(ModelCatalog.models.any { it.id==id }) changeEmbedded(id,state.embeddedBackend) },
+                    onEmbeddedBackendChange = { name -> if(name in setOf("CPU","GPU")) changeEmbedded(state.embeddedModelId,name) },
                     onBenchmarkEmbedded = { benchmarkEmbedded() },
+                    onProbeOmni = { probeOmni() },
+                    onLoadOmni = { loadOmni() },
+                    onTestOmni = { testOmni() },
                     onGitHubAgentEnabled = { enabled -> if(!state.busy && !state.embeddedLoading && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
                     onGitHubConnect = { credential -> connectGithub(credential) },
                     onGitHubTest = { connectGithub(null) },
@@ -339,24 +377,25 @@ class MainActivity : ComponentActivity() {
         val spec=selectedSpec()
         state=state.copy(embeddedInstalled=false,modelTotalBytes=spec.totalBytes,modelDownloadedBytes=0,embeddedStatus="Проверка модели…")
         uiScope.launch {
-            val file = withContext(Dispatchers.IO) { runCatching { modelStore.verifiedModel(spec) }.getOrNull() }
+            val file = withContext(Dispatchers.IO) { runCatching { modelStore.verifiedModel(spec,destroying::get) }.getOrNull() }
             if(file!=null) verifiedSpecs.add(spec.id) else verifiedSpecs.remove(spec.id)
             if(spec.id==state.embeddedModelId) state=state.copy(embeddedInstalled=file!=null,modelDownloadedBytes=if(file!=null) spec.totalBytes else 0,embeddedStatus=if(file!=null) "Вес и SHA-256 подтверждены; загрузите в память" else "Модель не установлена")
         }
     }
     private fun changeEmbedded(modelId: String, backend: String) {
-        if(state.busy || state.embeddedLoading || state.downloadingModel || state.benchmarking) return
-        val old=embedded; embedded=null
-        state=state.copy(embeddedModelId=modelId,embeddedBackend=backend,embeddedReady=false,embeddedLoading=old!=null,benchmarkSummary=null)
+        if(state.busy || state.embeddedLoading || state.downloadingModel || state.benchmarking || state.testingApi || state.confirmation!=null) return
+        getSharedPreferences("settings",MODE_PRIVATE).edit().putString("embeddedModel",modelId).putString("embeddedBackend",backend).apply()
+        val old=detachGenieX(); val oldOmni=detachOmni()
+        state=state.copy(embeddedModelId=modelId,embeddedBackend=backend,embeddedReady=false,embeddedLoading=old!=null || oldOmni!=null,benchmarkSummary=null)
         uiScope.launch {
-            if(old!=null) withContext(Dispatchers.IO) { runCatching { old.close() } }
+            withContext(Dispatchers.IO) { runCatching { old?.close() }; runCatching { oldOmni?.close() } }
             state=state.copy(embeddedLoading=false)
             verifySelected()
         }
     }
     private fun benchmarkEmbedded() {
         val model=embedded ?: return
-        if(state.busy || state.benchmarking) return
+        if(state.busy || state.benchmarking || state.embeddedLoading || state.testingApi || state.confirmation!=null) return
         state=state.copy(benchmarking=true,benchmarkSummary=null)
         uiScope.launch {
             val r=withContext(Dispatchers.IO) { runCatching { model.benchmark(applicationContext) }.getOrNull() }
@@ -365,7 +404,10 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun client(): ChatClient {
-        if (state.runtimeMode == AgentRuntimeMode.Embedded) return embedded ?: error("Model not loaded")
+        if (state.runtimeMode == AgentRuntimeMode.Embedded) return omni?.takeIf{it.isAlive()} ?: embedded ?: error("Model not loaded")
+        return apiClient()
+    }
+    private fun apiClient(): ChatClient {
         val raw = state.endpoint.trim().trimEnd('/')
         val url = when {
             raw.endsWith("/v1/chat/completions") -> raw
@@ -385,11 +427,11 @@ class MainActivity : ComponentActivity() {
     }
     private fun checkpoint(phase: TaskPhase) { uiScope.launch(sessionIO) { runCatching { sessions.checkpoint(phase) } } }
     private fun send(text: String) {
-        if (state.busy || state.githubBusy || state.testingApi || state.benchmarking || state.embeddedLoading || state.confirmation != null || pending!=null || githubPending!=null || exportSource!=null || importInFlight || clearingChat || text.isBlank()) return
+        if (state.busy || state.githubBusy || state.testingApi || state.benchmarking || state.omniProbing || state.embeddedLoading || state.confirmation != null || pending!=null || githubPending!=null || exportSource!=null || importInFlight || clearingChat || text.isBlank()) return
         val history=state.messages.takeLast(12).map { ChatMessage(if(it.fromUser) "user" else "assistant",it.text) }
         append(text, true)
         state = state.copy(draft = "")
-        if(state.runtimeMode==AgentRuntimeMode.Embedded && state.autoRouting) {
+        if(state.runtimeMode==AgentRuntimeMode.Embedded && state.autoRouting && omni==null) {
             val choices=MeasuredModelSelector.ranked(text,ModelCatalog.models.filter{it.id in verifiedSpecs},routeStore.records())
             val decision=choices.firstOrNull()
             if(decision!=null) {
@@ -402,6 +444,7 @@ class MainActivity : ComponentActivity() {
             } else state=state.copy(routingStatus="Нет проверенных установленных профилей для автовыбора; используется ручной.")
         }
         val c = try { client() } catch (_:Exception) {
+            if(omni?.isAlive()==false) { val dead=detachOmni(); state=state.copy(embeddedReady=false,embeddedStatus="Процесс Omni остановлен"); uiScope.launch(Dispatchers.IO){runCatching{dead?.close()}} }
             append(if (state.runtimeMode == AgentRuntimeMode.Embedded) "Откройте «Модели», скачайте и загрузите модель." else "Выберите идентификатор модели и адрес локального API в Настройках. Подключение не подтверждено.", false); return
         }
         run(text, c, history)
@@ -409,20 +452,19 @@ class MainActivity : ComponentActivity() {
     private fun routeLoadThenRun(choices: List<RouteDecision>,text:String,history:List<ChatMessage>) {
         val first=choices.firstOrNull() ?: return
         state=state.copy(embeddedLoading=true,embeddedReady=false,embeddedStatus="Автовыбор: загрузка ${first.spec.label}…",embeddedModelId=first.spec.id,embeddedBackend=first.backend.name,modelTotalBytes=first.spec.totalBytes)
-        val old=embedded;embedded=null
+        val old=detachGenieX()
         uiScope.launch {
             val result=withContext(Dispatchers.IO){
                 runCatching { old?.close() }
                 var matched: Pair<RouteDecision,EmbeddedGenieX>?=null
                 for(decision in choices.take(2)) {
                     val candidate=runCatching{EmbeddedGenieX.open(applicationContext,modelStore,decision.spec,decision.backend)}.getOrNull()
-                    if(candidate!=null){matched=decision to candidate;break}
+                    if(candidate!=null && adoptGenieX(candidate)){matched=decision to candidate;break}
                 }
                 matched
             }
             val chosen=result?.first ?: first
             val loaded=result?.second
-            embedded=loaded
             state=state.copy(embeddedLoading=false,embeddedReady=loaded!=null,embeddedInstalled=true,embeddedModelId=chosen.spec.id,embeddedBackend=chosen.backend.name,modelTotalBytes=chosen.spec.totalBytes,routingStatus=if(loaded!=null) chosen.reason else "Все проверенные варианты загрузки недоступны сейчас",embeddedStatus=if(loaded!=null)"Выбран профиль ${chosen.spec.label} / ${chosen.backend.name}" else "Не удалось загрузить проверенный профиль при текущем состоянии памяти")
             if(loaded==null) append("Автовыбор не смог загрузить профиль. Попробуй освободить память или выбрать модель вручную.",false)
             else run(text,loaded,history)
@@ -433,7 +475,7 @@ class MainActivity : ComponentActivity() {
         val adapter = if(state.githubAgentEnabled && state.githubLogin!=null && repo!=null) {
             runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim()) }.getOrNull()
         } else null
-        val loop = BoundedAgentLoop(c, workspace, scopedTools=adapter)
+        val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter)
         perform(loop) { cancel -> loop.run(text, cancelled=cancel::get,history=history,paused=pauseFlag::get) }
     }
     private fun perform(loop: BoundedAgentLoop, allowPause:Boolean=true, action: (AtomicBoolean) -> AgentTurn) {
@@ -452,6 +494,7 @@ class MainActivity : ComponentActivity() {
                 try { action(cancel) } catch (_:Exception) { AgentTurn(AgentTurn.Kind.ERROR,"Операция завершилась ошибкой") }
             }
             stopTask?.join()
+            if(omni?.isAlive()==false) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}}; state=state.copy(embeddedReady=false,embeddedStatus="Процесс Omni остановлен; загрузите модель снова") }
             if (cancel.get()) {
                 result.confirmation?.let { loop.reject(it.token) }
                 state=state.copy(busy=false,paused=false,pauseAvailable=false,activeTaskTitle=null,tasks=state.tasks.map{if(it.id==tid)it.copy(state="Остановлена") else it})
@@ -491,15 +534,15 @@ class MainActivity : ComponentActivity() {
         if(!cancel.compareAndSet(false,true)) return
         pauseFlag.set(false)
         state = state.copy(activeTaskTitle="Остановка…")
-        stopTask = uiScope.launch(Dispatchers.IO) { embedded?.let { active -> runCatching { active.stopGeneration() } } }
+        stopTask = uiScope.launch(Dispatchers.IO) { embedded?.let { active -> runCatching { active.stopGeneration() } }; omni?.let { active -> runCatching { active.stop() } } }
     }
     private fun removeModel() {
-        if(state.busy || state.downloadingModel || state.embeddedLoading || state.benchmarking) return
+        if(state.busy || state.downloadingModel || state.embeddedLoading || state.benchmarking || state.testingApi || state.confirmation!=null) return
         val spec=selectedSpec()
-        val old=embedded;embedded=null
+        val old=detachGenieX(); val oldOmni=detachOmni()
         state=state.copy(embeddedLoading=true,embeddedReady=false)
         uiScope.launch {
-            val ok=withContext(Dispatchers.IO){ runCatching { old?.close(); modelStore.remove(spec) }.getOrDefault(false) }
+            val ok=withContext(Dispatchers.IO){ runCatching { old?.close(); oldOmni?.close(); modelStore.remove(spec) }.getOrDefault(false) }
             verifiedSpecs.remove(spec.id)
             state=state.copy(embeddedLoading=false,embeddedInstalled=false,modelDownloadedBytes=0,embeddedStatus=if(ok)"Модель удалена" else "Не удалось удалить все файлы")
             logEvent(if(ok)"INFO" else "ERROR","Удаление модели: ${spec.label}")
@@ -514,31 +557,81 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             var latest = 0L
             val success = withContext(Dispatchers.IO) { runCatching {
-                modelStore.download(spec, cancel::get) { done,total ->
+                modelStore.download(spec, { cancel.get() || destroying.get() }) { done,total ->
                     if (cancel.get()) throw java.io.IOException("Cancelled")
-                    if (done-latest >= 8_000_000L || done==total) { latest = done; uiScope.launch { state = state.copy(modelDownloadedBytes=done, modelTotalBytes=total) } }
+                    if (done<latest || done-latest >= 8_000_000L || done==total) { latest = done; uiScope.launch { state = state.copy(modelDownloadedBytes=done, modelTotalBytes=total) } }
                 }
             }.isSuccess }
             if(success) verifiedSpecs.add(spec.id)
             logEvent(if(success)"INFO" else "ERROR","Загрузка ${spec.label}: ${if(success)"SHA-256 проверен" else "не завершена"}")
-            state = state.copy(downloadingModel=false,embeddedInstalled=success,embeddedStatus=if (success) "Все файлы скачаны, размер и SHA-256 подтверждены" else if(cancel.get()) "Загрузка отменена" else "Загрузка не удалась или контрольная сумма не совпала")
+            state = state.copy(downloadingModel=false,embeddedInstalled=success,embeddedStatus=if (success) "Все файлы скачаны, размер и SHA-256 подтверждены" else if(cancel.get()) "Загрузка остановлена. Нажмите «Скачать» для продолжения." else "Загрузка не завершена. Повторите попытку; пригодная часть будет использована.")
         }
     }
     private fun loadEmbedded() {
-        if (!state.embeddedInstalled || state.embeddedLoading || state.downloadingModel || state.busy || state.benchmarking) return
+        if (!state.embeddedInstalled || state.embeddedLoading || state.downloadingModel || state.busy || state.benchmarking || state.testingApi || state.confirmation!=null) return
         if(!selectedSpec().canLoad) {state=state.copy(embeddedStatus=selectedSpec().reason);return}
         val spec=selectedSpec(); val backend=selectedBackend()
-        state = state.copy(embeddedLoading=true,embeddedStatus="Загрузка в память…")
+        val oldOmni=detachOmni(); val old=detachGenieX()
+        state = state.copy(embeddedLoading=true,embeddedReady=false,embeddedStatus="Загрузка в память…")
         uiScope.launch {
-            val resolved = withContext(Dispatchers.IO) { runCatching { embedded?.close(); EmbeddedGenieX.open(applicationContext,modelStore,spec,backend) }.getOrNull() }
-            embedded = resolved
+            val resolved = withContext(Dispatchers.IO) { runCatching { old?.close(); oldOmni?.close(); EmbeddedGenieX.open(applicationContext,modelStore,spec,backend).takeIf { adoptGenieX(it) } }.getOrNull() }
             if(resolved!=null) verifiedSpecs.add(spec.id)
             state = state.copy(embeddedLoading=false,embeddedReady=resolved != null,embeddedStatus=if(resolved != null) "Модель загружена; запрошен ${backend.name}, фактическое ускорение не доказано" else "Не удалось загрузить модель. Проверьте память и совместимость")
         }
     }
+    private fun omniIdle() = !state.busy && !state.githubBusy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking && !state.omniProbing && !state.testingApi && state.confirmation==null
+    private fun probeOmni() {
+        if(!omniIdle() || state.runtimeMode!=AgentRuntimeMode.Embedded || state.embeddedReady) return
+        val old=detachGenieX(); val oldOmni=detachOmni()
+        state=state.copy(omniProbing=true,embeddedLoading=true,embeddedReady=false,omniProven=false,omniProbeStatus="Проверка установленного runtime…")
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO) {
+                runCatching { old?.close(); oldOmni?.close(); OmniWorkerClient.probe(applicationContext,destroying::get) }.getOrNull()
+            }
+            state=state.copy(omniProbing=false,embeddedLoading=false,omniProven=result?.available==true,omniProbeStatus=if(result?.available==true) "Нативный CPU-процесс запустился; инференс ещё не проверен" else "Не удалось запустить нативный процесс: ${result?.status ?: "ошибка"}")
+        }
+    }
+    private fun loadOmni() {
+        if(!omniIdle() || state.runtimeMode!=AgentRuntimeMode.Embedded || state.embeddedReady || !state.embeddedInstalled || !state.omniProven) return
+        val spec=selectedSpec()
+        if(spec!=ModelCatalog.minicpm2b && spec!=ModelCatalog.minicpmLco) return
+        val heavy=spec==ModelCatalog.minicpmLco
+        if(heavy) { state=state.copy(embeddedStatus="LES CPU пока несовместим; запуск отключён."); return }
+        val evidence=omniEvidence
+        if(heavy && evidence?.passed!=true) return
+        val old=detachGenieX(); val oldOmni=detachOmni()
+        state=state.copy(embeddedLoading=true,embeddedReady=false,embeddedBackend="CPU",embeddedStatus="Проверка весов и запуск Omni…",benchmarkSummary=null)
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO) {
+                runCatching {
+                    old?.close(); oldOmni?.close()
+                    OmniWorkerClient.open(applicationContext,modelStore,spec,allowHeavyTrial=heavy,smokeEvidence=evidence,cancelled=destroying::get).also {
+                        adoptOmni(it)
+                    }
+                }
+            }
+            val ready=result.isSuccess && omni?.isAlive()==true
+            if(heavy) { omniEvidence=null }
+            state=state.copy(embeddedLoading=false,embeddedReady=ready,omni2bVerified=if(heavy) false else state.omni2bVerified,embeddedStatus=if(ready) "Omni CPU: модель загружена; качество и скорость ещё не измерены" else "Не удалось загрузить Omni. Проверьте свободную ОЗУ, выполните пробу и тест 2B повторно.")
+        }
+    }
+    private fun testOmni() {
+        val active=omni ?: return
+        if(!omniIdle() || state.runtimeMode!=AgentRuntimeMode.Embedded || !active.isAlive()) return
+        state=state.copy(benchmarking=true,benchmarkSummary=null)
+        uiScope.launch {
+            val evidence=withContext(Dispatchers.IO) { runCatching { active.runSmokeTest() }.getOrNull() }
+            if(!active.isHeavy) omniEvidence=evidence?.takeIf{it.passed}
+            val alive=active.isAlive()
+            if(!alive) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}} }
+            state=state.copy(benchmarking=false,embeddedReady=alive,omni2bVerified=if(active.isHeavy) false else omniEvidence!=null,
+                benchmarkSummary=evidence?.copyReport() ?: "Тест завершился ошибкой",
+                omniProbeStatus=if(evidence?.passed==true) "Фактический CPU-инференс подтверждён: ${active.modelId}" else "Контрольный ответ не прошёл проверку")
+        }
+    }
     private fun testApi() {
-        if(state.busy || state.githubBusy || state.testingApi || state.confirmation!=null || exportSource!=null || importInFlight) return
-        val c = try { client() } catch (_:Exception) {state = state.copy(backendStatus="Проверьте адрес и ID модели");return}
+        if(state.busy || state.githubBusy || state.testingApi || state.embeddedLoading || state.benchmarking || state.confirmation!=null || exportSource!=null || importInFlight) return
+        val c = try { apiClient() } catch (_:Exception) {state = state.copy(backendStatus="Проверьте адрес и ID модели");return}
         val snapshot = state.endpoint to state.modelId
         state = state.copy(testingApi=true,backendStatus="Проверка…")
         job = uiScope.launch {
@@ -554,5 +647,13 @@ class MainActivity : ComponentActivity() {
             else state = state.copy(testingApi=false)
         }
     }
-    override fun onDestroy() { stopped?.set(true); downloadStop.set(true); pending?.let { it.loop.reject(it.token) }; githubPending?.let { githubMutations.rejectPreview(it.token) }; uiScope.cancel(); val old = embedded; embedded = null; if(old != null) Thread { runCatching { old.close() } }.start(); super.onDestroy() }
+    override fun onDestroy() {
+        destroying.set(true)
+        val oldOmni=detachOmni(); val old=detachGenieX()
+        stopped?.set(true); downloadStop.set(true)
+        pending?.let { it.loop.reject(it.token) }; githubPending?.let { githubMutations.rejectPreview(it.token) }
+        uiScope.cancel()
+        Thread { runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
+        super.onDestroy()
+    }
 }

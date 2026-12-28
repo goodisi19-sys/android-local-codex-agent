@@ -17,3 +17,7 @@ This is an experimental Android agent, not a released or physically validated pr
 - Model routing and fallback must use actual measured results. No paid queries or automatic downloads.
 - Safe Android action automation, fully supported advanced models, and full terminal/workflow orchestration are not complete.
 - Review architecture, security and UI independently after integration.
+- 0.5: measured profile routing (40 passed tests, lint 0 errors); 0.4 and 0.5 GitHub Actions completed successfully (52276921206 and 52277624518).
+- 0.6 experimental: package-installed ARM64 PIE worker for pinned MiniCPM5 2B and LCO, LCW1 bounded protocol, separate CPU probe, one model in memory, real 2B smoke gate before explicit 15B experiment. Reproducible CI source build; MIT notice included. No model or executable fetched at runtime except pinned model weights. On-device execution unverified. Resume checks use per-asset partial files and strict HTTP ranges; finish with full SHA-256.
+
+- Actual desktop x86_64 CPU tests (4 threads, ctx512, same pinned worker): 2B exact SHA verified; load 998 ms, peak 1,603,432 KiB RSS, strict 1/5 tasks; app smoke prompt 17+28 answered 45. 15B LCO exact 6,819,610,624 bytes and SHA verified but load failed at CPU backend alloc-only expert tensor (upstream missing CPU support). LCO launch disabled pending verified correction; not a device result.

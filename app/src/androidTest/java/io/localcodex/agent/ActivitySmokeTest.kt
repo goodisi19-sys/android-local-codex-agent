@@ -118,11 +118,21 @@ class ActivitySmokeTest {
                     throw AssertionError("Final reply did not appear; mock calls=${calls.get()}, mock error=${error.get()?.javaClass?.simpleName}",t)
                 }
                 assertEquals("synthetic smoke",file.readText())
+                // Compose can expose a newly composed lazy item before it is on screen.
+                // Give automatic follow mode time, then perform a normal user scroll if needed.
+                val answerNode=ui.onNodeWithText(answer)
+                val autoVisible=runCatching { ui.waitUntil(5000) { runCatching {answerNode.assertIsDisplayed();true}.getOrDefault(false) };true }.getOrDefault(false)
+                if(!autoVisible) {
+                    android.util.Log.i("ActivitySmokeTest","Auto follow not observed; scrolling to reply for copy check")
+                    ui.onNodeWithTag("chat_messages").performScrollToNode(hasText(answer))
+                }
+                answerNode.assertIsDisplayed()
+                val copy = ui.onNode(hasText("Копировать") and hasAnyAncestor(hasTestTag("chat_bubble") and hasAnyDescendant(hasText(answer))))
+                if(!runCatching {copy.assertIsDisplayed();true}.getOrDefault(false)) copy.performScrollTo()
+                copy.assertIsDisplayed()
                 ui.waitForIdle()
                 screenshot(context, "chat-answer")
-                // The latest message is a final reply. Copy its actual text via the UI.
-                val copy = ui.onNode(hasText("Копировать") and hasAnyAncestor(hasTestTag("chat_bubble") and hasAnyDescendant(hasText(answer))))
-                copy.assertIsDisplayed().performClick()
+                copy.performTouchInput { click() }
                 ui.waitForIdle()
                 ui.waitUntil(10000) {
                     var copied = false

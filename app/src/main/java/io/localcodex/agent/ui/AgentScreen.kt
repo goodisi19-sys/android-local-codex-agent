@@ -350,7 +350,9 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
     }
     LaunchedEffect(state.messages.lastOrNull()?.id, state.messages.lastOrNull()?.text) {
         if (state.messages.isNotEmpty() && (followLatest || state.messages.last().fromUser)) {
-            listState.scrollToItem(state.messages.size) // final small anchor, not top of long reply
+            // Defer position to the next remeasure, not the previous list layout.
+            // Appends can arrive while the keyboard changes the viewport.
+            listState.requestScrollToItem(state.messages.size) // final small anchor
             followLatest = true
         }
     }

@@ -25,8 +25,15 @@ jobs:
           "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
           test -c /dev/kvm
           sudo chown "$USER" /dev/kvm
-          echo no | "$(dirname "$manager")/avdmanager" create avd --force -n local-codex-smoke -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
-          printf '\nhw.keyboard=no\n' >> "$HOME/.android/avd/local-codex-smoke.avd/config.ini"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/local-codex-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo no | "$(dirname "$manager")/avdmanager" create avd --force -n local-codex-smoke -p "$ANDROID_AVD_HOME/local-codex-smoke.avd" -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+          config="$ANDROID_AVD_HOME/local-codex-smoke.avd/config.ini"
+          test -f "$config"
+          sed -i '/^hw.keyboard=/d' "$config"
+          printf '\nhw.keyboard=no\n' >> "$config"
       - name: Launch emulator and wait for Android
         run: |
           set -euxo pipefail

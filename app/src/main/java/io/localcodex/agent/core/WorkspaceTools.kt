@@ -48,7 +48,7 @@ class ConfirmationGate(
 }
 
 sealed interface ToolResult {
-    data class Text(val text: String, val verbatimComplete:Boolean=false) : ToolResult
+    data class Text(val text: String, val verbatimComplete:Boolean=false, internal val metadataPrefix:String?=null) : ToolResult
     data class NeedsConfirmation(val request: ConfirmationRequest) : ToolResult
 }
 
@@ -66,6 +66,33 @@ class WorkspaceTools(private val root: File, private val gate: ConfirmationGate 
 
     @Synchronized fun search(directory: String, query: String, cancelled: () -> Boolean = { false }): ToolResult.Text =
         ToolResult.Text(discovery.search(directory, query, cancelled))
+
+    /** One-based inclusive line range, safe text only. Snapshot SHA covers bytes actually read.
+     * Range payload is bounded; no raw credential-redacted text is exposed. */
+    @Synchronized fun readRange(path:String,startLine:Int,endLine:Int,cancelled:()->Boolean={false}):ToolResult.Text {
+        require(startLine in 1..500_000 && endLine in startLine..500_000 && endLine-startLine<80){"Invalid bounded line range"}
+        val target=validate(WorkspaceAction.Read(path))
+        val (text,sha)=SafeTextPolicy.readRangeSnapshot(target,maxFileBytes,cancelled)
+        val lines=text.lineSequence().iterator()
+        var line=0; var actualEnd=startLine-1; var used=0; var clipped=false
+        val out=StringBuilder()
+        while(lines.hasNext()){
+            check(!cancelled() && !Thread.currentThread().isInterrupted){"Read cancelled"}
+            val value=lines.next();line++
+            if(line<startLine) continue
+            if(line>endLine) break
+            val row="$line: $value\n"; val n=ConservativeContextBudget.byteSize(row)
+            if(n>1024-used){
+                // Show even a single long line as an explicitly clipped preview, never fake its completeness.
+                if(actualEnd<startLine){out.append(ConservativeContextBudget.utf8Prefix(row,1024));actualEnd=line}
+                clipped=true;break
+            }
+            out.append(row);used+=n;actualEnd=line
+        }
+        require(actualEnd>=startLine){"Range starts after end of file"}
+        val metadata="Snapshot SHA-256: $sha\nRequested lines $startLine-$endLine; selected $startLine-$actualEnd (preview may be shortened; line separators normalized).\n"
+        return ToolResult.Text(metadata+out+if(clipped)"[Range truncated; request fewer lines]" else "",metadataPrefix=metadata)
+    }
 
     @Synchronized fun execute(action: WorkspaceAction): ToolResult {
         val target = validate(action)
@@ -127,6 +154,7 @@ class WorkspaceTools(private val root: File, private val gate: ConfirmationGate 
                 require(action.content.length <= 8000 && action.content.toByteArray(Charsets.UTF_8).size <= maxFileBytes) { "Write exceeds reviewable preview limit" }
                 require(SecretRedactor.redact(action.content) == action.content) { "Credential-shaped content cannot be written" }
                 require(!target.exists() || (target.isFile && target.length() <= maxFileBytes)) { "Invalid write target" }
+                if (target.exists()) requireUnchangedText(target)
             }
             is WorkspaceAction.Patch -> {
                 require(reviewable(action.expected) && reviewable(action.replacement)) { "Unreviewable control characters" }
@@ -138,19 +166,26 @@ class WorkspaceTools(private val root: File, private val gate: ConfirmationGate 
         return target
     }
 
-    private fun reviewable(text: String): Boolean = text.all { c ->
+    private fun reviewable(text: String): Boolean = Charsets.UTF_8.newEncoder().canEncode(text) && text.all { c ->
         (c.code >= 32 || c == '\n' || c == '\r' || c == '\t') &&
             c.code !in 0x7f..0x9f && c.code !in 0x202a..0x202e && c.code !in 0x2066..0x2069
     }
 
     private fun patchedText(target: File, action: WorkspaceAction.Patch): String {
         require(target.isFile && target.length() <= maxFileBytes) { "Patch target missing or too large" }
-        val original = target.readText(Charsets.UTF_8)
+        val original = requireUnchangedText(target)
         val first = original.indexOf(action.expected)
         require(action.expected.isNotEmpty() && first >= 0 && original.indexOf(action.expected, first + action.expected.length) < 0) { "Patch context must occur exactly once" }
         val updated = original.replaceRange(first, first + action.expected.length, action.replacement)
+        require(reviewable(updated) && SafeTextPolicy.sanitize(updated) == updated) { "Patched text is not safe for exact review" }
         require(updated.toByteArray(Charsets.UTF_8).size <= maxFileBytes) { "Patched file exceeds size limit" }
         return updated
+    }
+
+    private fun requireUnchangedText(target: File): String {
+        val read = SafeTextPolicy.readResult(target,maxFileBytes)
+        require(read.unchanged && reviewable(read.text)) { "Existing file contains protected or unreviewable data" }
+        return read.text
     }
 
     private fun state(target: File): String? {

@@ -69,7 +69,7 @@ object HardwareProbe {
             var sample:HardwareProbeSample?=null
             var error:String?=null
             try {
-                runtime=EmbeddedGenieX.open(context,store,ModelCatalog.npuProbe,backend,diagnosticOnly=true)
+                runtime=EmbeddedGenieX.open(context,store,ModelCatalog.npuProbe,backend,diagnosticOnly=true,cancelled=cancelled)
                 active(runtime)
                 if(!cancelled()) sample=runtime.runHardwareProbe()
                 if(cancelled()) error="cancelled"

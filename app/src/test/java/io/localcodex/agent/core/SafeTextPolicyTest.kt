@@ -29,4 +29,23 @@ class SafeTextPolicyTest {
         assertEquals("api_key=[REDACTED]",SafeTextPolicy.fromBytes("api_key=abcdefghijk".toByteArray()))
         assertFalse(SecretRedactor.redact("-----BEGIN OPENSSH PRIVATE KEY-----\nPAYLOAD").contains("PAYLOAD"))
     }
+    @Test fun invalidExistingBytesOrProtectedTextNeverMutated() {
+        val root=Files.createTempDirectory("strict-patch-test").toFile()
+        try {
+            val file=File(root,"sample.bin")
+            val tools=WorkspaceTools(root)
+            for(bytes in listOf(byteArrayOf(0xff.toByte(),65,66,67), "ABC\u0000".toByteArray(), "ABC\napi_key=abcdefghijk".toByteArray(), "ABC\n-----BEGIN PRIVATE KEY-----\nsecret".toByteArray())) {
+                file.writeBytes(bytes)
+                assertTrue(runCatching{tools.execute(WorkspaceAction.Patch("sample.bin","ABC","XYZ"))}.isFailure)
+                assertTrue(runCatching{tools.execute(WorkspaceAction.Write("sample.bin","XYZ"))}.isFailure)
+                assertArrayEquals(bytes,file.readBytes())
+            }
+            file.writeText("ABC\r\nРусский😀")
+            assertTrue(runCatching{tools.execute(WorkspaceAction.Patch("sample.bin","ABC","\ud800"))}.isFailure)
+            assertTrue(runCatching{tools.execute(WorkspaceAction.Write("new.txt","\ud800"))}.isFailure)
+            val proposal=tools.execute(WorkspaceAction.Patch("sample.bin","ABC","XYZ")) as ToolResult.NeedsConfirmation
+            tools.confirm(proposal.request.token)
+            assertArrayEquals("XYZ\r\nРусский😀".toByteArray(),file.readBytes())
+        } finally {root.deleteRecursively()}
+    }
 }

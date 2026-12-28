@@ -280,7 +280,7 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
                 },
                 navigationIcon = {
                     Box {
-                        TextButton(onClick = { menuOpen = true }, modifier = Modifier.padding(start = 4.dp).testTag("main_menu")) {
+                        TextButton(onClick = { menuOpen = true }, modifier = Modifier.padding(start = 4.dp).testTag("main_menu").semantics { contentDescription = "Открыть меню" }) {
                             Text("☰", style = MaterialTheme.typography.titleLarge)
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -422,12 +422,14 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
         }
         if(state.messages.isNotEmpty()) item(key = "chat-tail") { Spacer(Modifier.height(2.dp)) }
     }
-    if (!atEnd && state.messages.isNotEmpty()) {
-        Button(
-            onClick = { scrollScope.launch { listState.scrollToItem(state.messages.size); followLatest=true } },
-            modifier = Modifier.align(Alignment.BottomCenter).padding(6.dp)
-        ) { Text("К последнему сообщению") }
     }
+    if (!atEnd && state.messages.isNotEmpty()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+            TextButton(
+                onClick = { scrollScope.launch { listState.scrollToItem(state.messages.size); followLatest=true } },
+                modifier = Modifier.semantics { contentDescription = "Перейти к последнему сообщению" }
+            ) { Text("К последнему сообщению") }
+        }
     }
     Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
     Row(
@@ -453,7 +455,7 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
         Button(
             onClick = { if (state.draft.isNotBlank() && !state.busy) actions.onSend(state.draft) },
             enabled = state.draft.isNotBlank() && !state.busy && !state.embeddedLoading && !state.testingApi && !state.githubBusy && !state.benchmarking && state.confirmation==null,
-            modifier = Modifier.padding(bottom = 4.dp).height(52.dp).testTag("chat_send"),
+            modifier = Modifier.padding(bottom = 4.dp).height(52.dp).testTag("chat_send").semantics { contentDescription = "Отправить сообщение" },
             shape = CircleShape,
         ) { Text("➤", style = MaterialTheme.typography.titleMedium) }
     }
@@ -592,14 +594,20 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                         }
                         TextButton(onClick = { clipboard.setText(AnnotatedString(option.source)) }) { Text("Копировать ссылку") }
                     }
-                    Text("Запрошенный backend", style = MaterialTheme.typography.titleSmall)
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        listOf("CPU", "GPU").forEach { engine ->
-                            RadioButton(selected = state.embeddedBackend.equals(engine, ignoreCase = true), enabled = selectable, onClick = { actions.onEmbeddedBackendChange(engine) })
-                            Text(engine)
+                    if (selectedOption?.canLoad == true) {
+                        Text("Запрошенный backend", style = MaterialTheme.typography.titleSmall)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            listOf("CPU", "GPU").forEach { engine ->
+                                RadioButton(selected = state.embeddedBackend.equals(engine, ignoreCase = true), enabled = selectable, onClick = { actions.onEmbeddedBackendChange(engine) })
+                                Text(engine)
+                            }
                         }
+                        Text("Выбор GPU — запрос, а не подтверждение аппаратного ускорения.", style = MaterialTheme.typography.bodySmall)
+                    } else if (omni2b) {
+                        Text("Эксперимент Omni работает только на CPU.", style = MaterialTheme.typography.bodySmall)
+                    } else if (selectedOption?.id == "qwen3-0.6b-q4_0-npu-probe") {
+                        Text("CPU и NPU сравниваются отдельным диагностическим тестом.", style = MaterialTheme.typography.bodySmall)
                     }
-                    Text("Выбор GPU/NPU — запрос, а не подтверждение аппаратного ускорения.", style = MaterialTheme.typography.bodySmall)
                     Text(state.embeddedStatus, style = MaterialTheme.typography.bodyMedium)
                     if (state.downloadingModel) {
                         val total = state.modelTotalBytes
@@ -1033,7 +1041,7 @@ private fun SettingsPage(state: AgentUiState, actions: AgentScreenActions) {
         val validEndpoint = isLoopbackEndpoint(state.endpoint)
         OutlinedTextField(value = state.endpoint, onValueChange = actions.onEndpointChange, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Адрес локального API") }, isError = !validEndpoint, supportingText = { Text(if (validEndpoint) "Только localhost / 127.0.0.1 / ::1" else "Укажите HTTP(S)-адрес локального сервера") })
         OutlinedTextField(value = state.modelId, onValueChange = actions.onModelIdChange, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Идентификатор модели") })
-        Button(onClick = actions.onTestApi, enabled = validEndpoint && !state.testingApi && !state.busy) { Text(if (state.testingApi) "Проверка…" else "Проверить API") }
+        Button(onClick = actions.onTestApi, enabled = validEndpoint && !state.testingApi && !state.busy && !state.githubBusy && !state.embeddedLoading && !state.benchmarking && state.confirmation == null) { Text(if (state.testingApi) "Проверка…" else "Проверить API") }
         Divider()
         Text("Внешний вид", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         Text("Голосовой ввод: микрофон открывает системное распознавание Android (может использовать интернет). Распознанный текст появится в черновике, без автоматической отправки.", style = MaterialTheme.typography.bodySmall)

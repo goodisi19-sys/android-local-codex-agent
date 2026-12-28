@@ -13,7 +13,8 @@ import com.geniex.sdk.bean.GenerationConfig
 import com.geniex.sdk.bean.LlmCreateInput
 import com.geniex.sdk.bean.LlmStreamResult
 import com.geniex.sdk.bean.ModelConfig
-import io.localcodex.agent.core.ChatClient
+import io.localcodex.agent.core.ConservativeContextClient
+import io.localcodex.agent.core.ConservativeContextBudget
 import io.localcodex.agent.core.ChatMessage
 import io.localcodex.agent.core.ChatReply
 import io.localcodex.agent.core.BackendOutcome
@@ -109,8 +110,14 @@ class EmbeddedGenieX private constructor(
     private val modelSha256: String,
     private val modelBytes: Long,
     private val lease: RuntimeLease.Lease
-) : ChatClient, Closeable {
-    private var closed = false
+) : ConservativeContextClient, Closeable {
+    override val conservativeContextTokens: Int get() = contextTokens
+    private val guard = NativeCallGuard(
+        stopNative = { runBlocking(Dispatchers.IO) { llm.stopStream().getOrThrow() } },
+        closeNative = { check(llm.destroy()==0) { "Native destruction failed; lease retained" }; lease.release() }
+    )
+    fun isUsable(): Boolean = guard.isUsable()
+    fun requestShutdown() = guard.requestShutdown()
     private data class TimedReply(val reply: ChatReply, val wallMs: Long, val ttftMs: Long?, val nativeProfile: NativeProfile)
 
     @Synchronized override fun complete(messages: List<ChatMessage>, maxTokens: Int): ChatReply {
@@ -122,22 +129,20 @@ class EmbeddedGenieX private constructor(
         return result.reply
     }
 
-    @Synchronized private fun timedComplete(messages: List<ChatMessage>, maxTokens: Int): TimedReply = runBlocking(Dispatchers.IO) {
-        check(!closed) { "Model closed" }
+    @Synchronized private fun timedComplete(messages: List<ChatMessage>, maxTokens: Int): TimedReply = guard.callProgress { progress -> runBlocking(Dispatchers.IO) {
         require(maxTokens in 1..2048)
         val start = System.nanoTime()
         val template = llm.applyChatTemplate(messages.map { GenieMessage(it.role, it.content) }.toTypedArray(), null, false).getOrThrow()
         // The SDK exposes no exact pre-generation token count in this adapter. UTF-8 bytes
         // are a deliberately conservative budget for the known byte-fallback GGUF model family.
-        val allowed = contextTokens - template.formattedText.toByteArray(Charsets.UTF_8).size - 32
-        if(allowed < 64) throw io.localcodex.agent.core.ContextBudgetException()
-        val effectiveTokens = minOf(maxTokens, allowed)
+        val effectiveTokens = ConservativeContextBudget.maxCompletionForFormattedPrompt(contextTokens,template.formattedText,maxTokens)
         val result = StringBuilder()
         var profile: NativeProfile? = null
         var first: Long? = null
         llm.generateStreamFlow(template.formattedText, config = GenerationConfig(maxTokens = effectiveTokens)).collect { event ->
             when (event) {
                 is LlmStreamResult.Token -> {
+                    if (event.text.isNotEmpty()) progress()
                     if (first == null && event.text.isNotEmpty()) first = (System.nanoTime() - start) / 1_000_000L
                     result.append(event.text)
                 }
@@ -147,7 +152,7 @@ class EmbeddedGenieX private constructor(
         }
         val completed = profile ?: error("Embedded inference did not complete")
         TimedReply(ChatReply(result.toString(), modelId), (System.nanoTime() - start) / 1_000_000L, first, completed)
-    }
+    } }
 
     /** Native probe on fixed public synthetic cases. No user text or secrets. */
     @Synchronized fun benchmark(context: Context, cancelled: () -> Boolean = { false }): BackendMeasurement {
@@ -165,7 +170,7 @@ class EmbeddedGenieX private constructor(
             val thermalBefore = thermal(context)
             val started = System.nanoTime()
             val result = try {
-                check(runBlocking(Dispatchers.IO) { llm.reset() } == 0) { "Model reset failed" }
+                check(guard.call { runBlocking(Dispatchers.IO) { llm.reset() } } == 0) { "Model reset failed" }
                 timedComplete(listOf(ChatMessage("user", item.prompt)), item.maxTokens)
             } catch (_: Exception) { null }
             check(!cancelled()) { "Benchmark cancelled" }
@@ -192,13 +197,14 @@ class EmbeddedGenieX private constructor(
             inferenceCompleted,r.reply.content.trim()=="45",profile,r.reply.content.take(80))
     }
 
-    suspend fun stopGeneration() { llm.stopStream().getOrThrow() }
+    suspend fun stopGeneration() {
+        check(kotlinx.coroutines.withContext(Dispatchers.IO) { guard.closeAwait() }) {
+            "Native release unconfirmed; force stop the application before reloading"
+        }
+    }
 
-    @Synchronized override fun close() {
-        if (closed) return
-        llm.close()
-        closed = true
-        lease.release()
+    override fun close() {
+        check(guard.closeAwait()) { "Native release unconfirmed; force stop the application before reloading" }
     }
 
     companion object {
@@ -210,20 +216,34 @@ class EmbeddedGenieX private constructor(
 
         /** Only one embedded context may exist process-wide. Close before switching model/backend. */
         fun open(context: Context, store: ModelStore, spec: ModelSpec = ModelCatalog.qwen15b,
-                 backend: ComputeBackend = ComputeBackend.CPU, diagnosticOnly:Boolean=false): EmbeddedGenieX = runBlocking(Dispatchers.IO) {
+                 backend: ComputeBackend = ComputeBackend.CPU, diagnosticOnly:Boolean=false,
+                 cancelled: () -> Boolean = { false }): EmbeddedGenieX {
             require(spec.canLoad || (diagnosticOnly && spec==ModelCatalog.npuProbe)) { spec.reason }
             require(!diagnosticOnly || (spec==ModelCatalog.npuProbe && backend in setOf(ComputeBackend.CPU,ComputeBackend.NPU)))
             require(backend!=ComputeBackend.NPU || diagnosticOnly) { "NPU requires explicit diagnostic mode" }
+            check(!cancelled()) { "Native load cancelled" }
             val lease = RuntimeLease.acquire("GenieX")
+            return NativeOpenAwaiter.await(cancelled=cancelled,startFailed={lease.release()},
+                create={ abandoned -> openBlocking(context,store,spec,backend,diagnosticOnly,lease) { cancelled() || abandoned() } },
+                discard={ it.requestShutdown() })
+        }
+
+        private fun openBlocking(context:Context,store:ModelStore,spec:ModelSpec,backend:ComputeBackend,
+                                 diagnosticOnly:Boolean,lease:RuntimeLease.Lease,cancelled:()->Boolean): EmbeddedGenieX = runBlocking(Dispatchers.IO) {
             var created: LlmWrapper? = null
             var transferred = false
+            var nativeCreateStarted = false
             try {
-                val file = store.verifiedModel(spec) ?: error("Download and verify the model first")
+                check(!cancelled()) { "Native load cancelled" }
+                val file = store.verifiedModel(spec,cancelled) ?: error("Download and verify the model first")
                 val memory = RuntimeRamGuard.read(context)
                 check(RuntimeRamGuard.mayLoad(spec, memory)) { "Insufficient available RAM for model and safety margin" }
                 val chosenContext = if(diagnosticOnly) 512 else RuntimeRamGuard.contextTokens(spec, memory)
                 val loadThermal = thermal(context)
+                check(!cancelled()) { "Native load cancelled" }
+                nativeCreateStarted = true
                 GenieXSdk.getInstance().init(context.applicationContext)
+                check(!cancelled()) { "Native load cancelled during SDK initialization" }
                 val started = System.nanoTime()
                 val llm = LlmWrapper.builder().llmCreateInput(LlmCreateInput(
                     model_path = file.absolutePath,
@@ -235,7 +255,8 @@ class EmbeddedGenieX private constructor(
             } finally {
                 if (!transferred) {
                     // If SDK returned a native handle, release only after successful destruction.
-                    if (created == null || runCatching { created!!.close() }.isSuccess) lease.release()
+                    if ((!nativeCreateStarted && created == null) ||
+                        (created != null && runCatching { created!!.destroy() == 0 }.getOrDefault(false))) lease.release()
                 }
             }
         }

@@ -7,7 +7,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-data class ChatMessage(val role: String, val content: String)
+data class ChatMessage(val role: String, val content: String, internal val toolOutputPrefix:String?=null)
 data class ChatReply(val content: String, val model: String?)
 fun interface ChatClient { fun complete(messages: List<ChatMessage>, maxTokens: Int): ChatReply }
 

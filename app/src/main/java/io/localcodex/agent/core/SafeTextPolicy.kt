@@ -29,18 +29,28 @@ internal object SafeTextPolicy {
         return SecretRedactor.redact(text.map{ if(it.code in 0x202a..0x202e || it.code in 0x2066..0x2069) ' ' else it }.joinToString(""))
     }
     fun read(file:File,maxBytes:Long):String=readResult(file,maxBytes).text
-    fun readResult(file:File,maxBytes:Long):ReadText {
+    fun readResult(file:File,maxBytes:Long):ReadText = decodedRead(readBytes(file,maxBytes) { false })
+    /** Range coordinates are valid only for unchanged safe text. Hash the exact same bounded byte snapshot. */
+    fun readRangeSnapshot(file:File,maxBytes:Long,cancelled:()->Boolean):Pair<String,String> {
+        val bytes=readBytes(file,maxBytes,cancelled)
+        val decoded=decodedRead(bytes)
+        require(decoded.unchanged) { "Range cannot expose redacted or transformed file data" }
+        val sha=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){ "%02x".format(it) }
+        return decoded.text to sha
+    }
+    private fun readBytes(file:File,maxBytes:Long,cancelled:()->Boolean):ByteArray {
         require(maxBytes in 1..16_000_000L)
         val output=ByteArrayOutputStream()
         Files.newInputStream(file.toPath(),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS).use { input ->
             val buffer=ByteArray(8192)
             while(true) {
+                check(!cancelled() && !Thread.currentThread().isInterrupted){"Read cancelled"}
                 val n=input.read(buffer)
                 if(n<0)break
                 require(output.size().toLong()+n<=maxBytes) {"File exceeds read limit"}
                 output.write(buffer,0,n)
             }
         }
-        return decodedRead(output.toByteArray())
+        return output.toByteArray()
     }
 }

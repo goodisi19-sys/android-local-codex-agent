@@ -744,11 +744,15 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             val r=withContext(Dispatchers.IO) { runCatching { model.benchmark(applicationContext) }.getOrNull() }
             val evidence=withContext(Dispatchers.IO){ r?.let{ result -> ModelCatalog.models.firstOrNull{ it.id==result.modelId }?.let{ spec->runCatching{routeStore.record(spec,result)}.getOrNull()} } }
+            if(!model.isUsable()) {
+                if(embedded===model) detachGenieX()
+                state=state.copy(embeddedReady=false,embeddedStatus=if(RuntimeLease.isOccupied()) "Нативная модель не освободилась; принудительно остановите приложение перед новой загрузкой." else "Загрузите модель снова.")
+            }
             state=state.copy(benchmarking=false,benchmarkSummary=r?.copyReport() ?: "Тест завершился ошибкой",routingStatus=if(evidence?.validated==true) "Профиль прошёл тесты и доступен автовыбору." else "Профиль не прошёл все тесты; автовыбор не будет его использовать.")
         }
     }
     private fun client(): ChatClient {
-        if (state.runtimeMode == AgentRuntimeMode.Embedded) return omni?.takeIf{it.isAlive()} ?: embedded ?: error("Model not loaded")
+        if (state.runtimeMode == AgentRuntimeMode.Embedded) return omni?.takeIf{it.isAlive()} ?: embedded?.takeIf{it.isUsable()} ?: error("Model not loaded")
         return apiClient()
     }
     private fun apiClient(): ChatClient {
@@ -826,14 +830,14 @@ class MainActivity : ComponentActivity() {
                 runCatching { old?.close() }
                 var matched: Pair<RouteDecision,EmbeddedGenieX>?=null
                 for(decision in choices.take(2)) {
-                    val candidate=runCatching{EmbeddedGenieX.open(applicationContext,modelStore,decision.spec,decision.backend)}.getOrNull()
+                    val candidate=runCatching{EmbeddedGenieX.open(applicationContext,modelStore,decision.spec,decision.backend,cancelled=destroying::get)}.getOrNull()
                     if(candidate!=null && adoptGenieX(candidate)){matched=decision to candidate;break}
                 }
                 matched
             }
             val chosen=result?.first ?: first
             val loaded=result?.second
-            state=state.copy(embeddedLoading=false,embeddedReady=loaded!=null,embeddedInstalled=true,embeddedModelId=chosen.spec.id,embeddedBackend=chosen.backend.name,modelTotalBytes=chosen.spec.totalBytes,routingStatus=if(loaded!=null) chosen.reason else "Все проверенные варианты загрузки недоступны сейчас",embeddedStatus=if(loaded!=null)"Выбран профиль ${chosen.spec.label} / ${chosen.backend.name}" else "Не удалось загрузить проверенный профиль при текущем состоянии памяти")
+            state=state.copy(embeddedLoading=false,embeddedReady=loaded!=null,embeddedInstalled=true,embeddedModelId=chosen.spec.id,embeddedBackend=chosen.backend.name,modelTotalBytes=chosen.spec.totalBytes,routingStatus=if(loaded!=null) chosen.reason else "Все проверенные варианты загрузки недоступны сейчас",embeddedStatus=if(loaded!=null)"Выбран профиль ${chosen.spec.label} / ${chosen.backend.name}" else if(RuntimeLease.isOccupied()) "Нативная загрузка не завершена или освобождение не подтверждено. Принудительно остановите приложение перед новой загрузкой." else "Не удалось загрузить проверенный профиль при текущем состоянии памяти")
             if(loaded==null) append("Автовыбор не смог загрузить профиль. Попробуй освободить память или выбрать модель вручную.",false)
             else run(text,loaded,history)
         }
@@ -864,7 +868,18 @@ class MainActivity : ComponentActivity() {
             val result = withContext(Dispatchers.IO) {
                 try { action(cancel) } catch (_:Exception) { AgentTurn(AgentTurn.Kind.ERROR,"Операция завершилась ошибкой") }
             }
-            stopTask?.join()
+            val stopFinished = withTimeoutOrNull(6_000L) { stopTask?.join(); true } ?: false
+            if (destroying.get() || activeTaskId != tid) {
+                result.confirmation?.let { loop?.reject(it.token) }
+                return@launch
+            }
+            if (!stopFinished || embedded?.isUsable()==false) {
+                detachGenieX()?.requestShutdown()
+                state=state.copy(embeddedReady=false,embeddedStatus=if(RuntimeLease.isOccupied())
+                    "Освобождение нативной модели не подтверждено. Если загрузка недоступна, принудительно остановите приложение в настройках Android и откройте снова."
+                    else "Нативная модель остановлена; загрузите её снова.")
+                if(RuntimeLease.isOccupied()) append("Нативная операция больше не ожидается, но освобождение памяти не подтверждено. При необходимости принудительно остановите приложение в настройках Android.",false)
+            }
             activeLoop=null
             for(verified in result.verifiedActionResults) { append("Подтверждённый результат: $verified",false); logEvent("INFO","Подтверждённое действие завершено") }
             if(result.verifiedActionResults.isNotEmpty()) refreshVerifiedReceipts()
@@ -970,7 +985,12 @@ class MainActivity : ComponentActivity() {
         pauseFlag.set(false)
         state = state.copy(activeTaskTitle="Остановка…")
         val loop=activeLoop
-        if(activeUsesRuntime) stopTask = uiScope.launch(Dispatchers.IO) { loop?.cancelTransport(); embedded?.let { active -> runCatching { active.stopGeneration() } }; omni?.let { active -> runCatching { active.stop() } } }
+        if(activeUsesRuntime) {
+            // Request terminal native shutdown immediately, independent of transport cancellation.
+            val native=embedded.takeIf{state.runtimeMode==AgentRuntimeMode.Embedded}
+            native?.requestShutdown()
+            stopTask = uiScope.launch(Dispatchers.IO) { loop?.cancelTransport(); native?.let { active -> runCatching { active.stopGeneration() } }; omni?.let { active -> runCatching { active.stop() } } }
+        }
     }
     private fun removeModel() {
         if(state.busy || state.downloadingModel || state.embeddedLoading || state.benchmarking || state.testingApi || state.confirmation!=null) return
@@ -1010,9 +1030,9 @@ class MainActivity : ComponentActivity() {
         val oldOmni=detachOmni(); val old=detachGenieX()
         state = state.copy(embeddedLoading=true,embeddedReady=false,embeddedStatus="Загрузка в память…")
         uiScope.launch {
-            val resolved = withContext(Dispatchers.IO) { runCatching { old?.close(); oldOmni?.close(); EmbeddedGenieX.open(applicationContext,modelStore,spec,backend).takeIf { adoptGenieX(it) } }.getOrNull() }
+            val resolved = withContext(Dispatchers.IO) { runCatching { old?.close(); oldOmni?.close(); EmbeddedGenieX.open(applicationContext,modelStore,spec,backend,cancelled=destroying::get).takeIf { adoptGenieX(it) } }.getOrNull() }
             if(resolved!=null) verifiedSpecs.add(spec.id)
-            state = state.copy(embeddedLoading=false,embeddedReady=resolved != null,embeddedStatus=if(resolved != null) "Модель загружена; запрошен ${backend.name}, фактическое ускорение не доказано" else "Не удалось загрузить модель. Проверьте память и совместимость")
+            state = state.copy(embeddedLoading=false,embeddedReady=resolved != null,embeddedStatus=if(resolved != null) "Модель загружена; запрошен ${backend.name}, фактическое ускорение не доказано" else if(RuntimeLease.isOccupied()) "Нативная загрузка не завершена или освобождение не подтверждено. Принудительно остановите приложение перед новой загрузкой." else "Не удалось загрузить модель. Проверьте память и совместимость")
         }
     }
     private fun omniIdle() = !state.busy && !state.githubBusy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking && !state.omniProbing && !state.testingApi && state.confirmation==null
@@ -1089,6 +1109,8 @@ class MainActivity : ComponentActivity() {
         val oldOmni=detachOmni(); val old=detachGenieX()
         stopped?.set(true); downloadStop.set(true);hardwareProbeCancel.set(true);snapshotCancel.set(true)
         val activeProbe=hardwareProbeRuntime.get()
+        old?.requestShutdown()
+        activeProbe?.requestShutdown()
         val loop=activeLoop
         val unclaimedBuild=githubBuildPending
         val unclaimedSnapshot=snapshotPending
@@ -1096,7 +1118,7 @@ class MainActivity : ComponentActivity() {
         snapshotPending=null
         pending?.let { it.loop.reject(it.token) }; githubPending?.let { githubMutations.rejectPreview(it.token) }
         uiScope.cancel()
-        Thread { runCatching{unclaimedSnapshot?.let{snapshotImporter.reject(it.token)}};runCatching{unclaimedBuild?.let{buildDispatcher().cancel(it)}};runCatching{loop?.cancelTransport()}; runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
+        Thread { runCatching{unclaimedSnapshot?.let{snapshotImporter.reject(it.token)}};runCatching{unclaimedBuild?.let{buildDispatcher().cancel(it)}};runCatching{loop?.cancelTransport()}; runCatching { oldOmni?.close() } }.start()
         super.onDestroy()
     }
 }

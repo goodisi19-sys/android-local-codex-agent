@@ -12,6 +12,19 @@ class CoreTest {
         assertEquals("a\n\"b", parsed.getValue("s").asString())
     }
 
+    @Test fun excessiveJsonNestingFailsClosedWithoutMutation() {
+        val nested="[".repeat(9000)+"]".repeat(9000)
+        assertThrows(IllegalArgumentException::class.java){Json.parse(nested)}
+        assertThrows(IllegalArgumentException::class.java){Json.parse("{\"a\":".repeat(100)+"0"+"}".repeat(100))}
+        val root=Files.createTempDirectory("deep-plan").toFile()
+        try {
+            val model=ChatClient{_,_->ChatReply(nested,null)}
+            val result=BoundedAgentLoop(model,WorkspaceTools(root)).run("write file")
+            assertEquals(AgentTurn.Kind.ERROR,result.kind)
+            assertTrue(root.listFiles()!!.isEmpty())
+        } finally {root.deleteRecursively()}
+    }
+
     @Test fun routerUsesOnlyValidatedAvailableMeasuredBackends() {
         val result = ModelRouter(RoutingPolicy(minimumQuality = .7)).choose(listOf(
             BackendOutcome("cpu", true, true, .8, 2_000),

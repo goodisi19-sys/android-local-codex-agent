@@ -1,0 +1,189 @@
+package io.localcodex.agent.core
+
+import java.io.File
+import java.security.MessageDigest
+
+sealed interface WorkspaceAction {
+    val relativePath: String
+    data class Read(override val relativePath: String) : WorkspaceAction
+    data class Write(override val relativePath: String, val content: String) : WorkspaceAction
+    data class Patch(override val relativePath: String, val expected: String, val replacement: String) : WorkspaceAction
+}
+
+data class ConfirmationRequest(val token: String, val summary: String)
+
+/** Confirmation is a capability to commit one immutable action and nothing else. */
+class ConfirmationGate(
+    private val ttlMs: Long = 120_000L,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L }
+) {
+    internal data class Pending(val action: WorkspaceAction, val priorState: String?, val workspaceId: String, val expiresAt: Long)
+    private val pending = mutableMapOf<String, Pending>()
+    private val random = java.security.SecureRandom()
+    init { require(ttlMs > 0) }
+
+    @Synchronized internal fun request(action: WorkspaceAction, priorState: String?, workspaceId: String): ConfirmationRequest {
+        pending.entries.removeAll { it.value.expiresAt <= nowMs() }
+        require(pending.size < 32) { "Too many pending confirmations" }
+        var token: String
+        do {
+            val bytes = ByteArray(32).also { random.nextBytes(it) }
+            token = bytes.joinToString("") { "%02x".format(it) }
+        } while (pending.containsKey(token))
+        pending[token] = Pending(action, priorState, workspaceId, nowMs() + ttlMs)
+        return ConfirmationRequest(token, when (action) {
+            is WorkspaceAction.Read -> "Прочитать ${action.relativePath}"
+            is WorkspaceAction.Write -> "Записать ${action.relativePath} (символов: ${action.content.length}):\n${action.content}"
+            is WorkspaceAction.Patch -> "Изменить ${action.relativePath}:\nБыло:\n${action.expected}\nСтанет:\n${action.replacement}"
+        })
+    }
+
+    @Synchronized internal fun consume(token: String): Pending {
+        val value = pending.remove(token) ?: throw IllegalArgumentException("Confirmation missing or already used")
+        require(value.expiresAt > nowMs()) { "Confirmation expired" }
+        return value
+    }
+
+    @Synchronized internal fun revoke(token: String) { pending.remove(token) }
+}
+
+sealed interface ToolResult {
+    data class Text(val text: String) : ToolResult
+    data class NeedsConfirmation(val request: ConfirmationRequest) : ToolResult
+}
+
+/** Workspace lock serializes validation, confirmation and revocation. A committed write is final;
+ * a revocation acquired before confirmation prevents it. Cancellation is checked immediately
+ * before commit while the same lock is held. */
+class WorkspaceTools(private val root: File, private val gate: ConfirmationGate = ConfirmationGate(), private val maxFileBytes: Long = 1_000_000) {
+    private val canonicalRoot = root.canonicalFile
+    init { require(canonicalRoot.exists() && canonicalRoot.isDirectory) { "Workspace directory must exist" } }
+
+    @Synchronized fun execute(action: WorkspaceAction): ToolResult {
+        val target = validate(action)
+        return if (action is WorkspaceAction.Read) {
+            ToolResult.Text(SecretRedactor.redact(target.readText(Charsets.UTF_8)))
+        } else {
+            ToolResult.NeedsConfirmation(gate.request(action, state(target), canonicalRoot.path))
+        }
+    }
+
+    /** Direct commit of frozen action. No model is consulted. Token is consumed on any attempt. */
+    @Synchronized fun confirm(token: String, cancelled: () -> Boolean = { false }): ToolResult.Text {
+        val pending = gate.consume(token)
+        require(pending.workspaceId == canonicalRoot.path) { "Confirmation belongs to another workspace" }
+        val action = pending.action
+        val target = validate(action)
+        require(state(target) == pending.priorState) { "Workspace changed; request a new confirmation" }
+        check(!cancelled()) { "Operation cancelled" }
+        return when (action) {
+            is WorkspaceAction.Read -> error("Read is not a confirmation action")
+            is WorkspaceAction.Write -> {
+                target.parentFile?.mkdirs()
+                val checked = resolve(action.relativePath, true)
+                check(!cancelled()) { "Operation cancelled" }
+                atomicReplace(checked, action.content, pending.priorState, cancelled)
+                ToolResult.Text("Write complete: ${action.relativePath}")
+            }
+            is WorkspaceAction.Patch -> {
+                val updated = patchedText(target, action)
+                check(!cancelled()) { "Operation cancelled" }
+                atomicReplace(target, updated, pending.priorState, cancelled)
+                ToolResult.Text("Patch complete: ${action.relativePath}")
+            }
+        }
+    }
+
+    @Synchronized fun revoke(token: String) { gate.revoke(token) }
+
+    private fun atomicReplace(target: File, content: String, prior: String?, cancelled: () -> Boolean) {
+        val temp = File.createTempFile("agent-write-", ".tmp", target.parentFile)
+        try {
+            temp.writeText(content, Charsets.UTF_8)
+            require(state(target) == prior) { "Workspace changed; request a new confirmation" }
+            check(!cancelled()) { "Operation cancelled" }
+            java.nio.file.Files.move(temp.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } finally { temp.delete() }
+    }
+
+    private fun validate(action: WorkspaceAction): File {
+        val target = resolve(action.relativePath, action !is WorkspaceAction.Read)
+        when (action) {
+            is WorkspaceAction.Read -> {
+                require(target.isFile && target.length() <= maxFileBytes) { "File missing or exceeds read limit" }
+            }
+            is WorkspaceAction.Write -> {
+                require(reviewable(action.content)) { "Unreviewable control characters" }
+                require(action.content.length <= 8000 && action.content.toByteArray(Charsets.UTF_8).size <= maxFileBytes) { "Write exceeds reviewable preview limit" }
+                require(SecretRedactor.redact(action.content) == action.content) { "Credential-shaped content cannot be written" }
+                require(!target.exists() || (target.isFile && target.length() <= maxFileBytes)) { "Invalid write target" }
+            }
+            is WorkspaceAction.Patch -> {
+                require(reviewable(action.expected) && reviewable(action.replacement)) { "Unreviewable control characters" }
+                require(action.expected.length <= 4000 && action.replacement.length <= 4000) { "Patch exceeds reviewable preview limit" }
+                require(SecretRedactor.redact(action.expected) == action.expected && SecretRedactor.redact(action.replacement) == action.replacement) { "Credential-shaped content cannot be patched" }
+                patchedText(target, action)
+            }
+        }
+        return target
+    }
+
+    private fun reviewable(text: String): Boolean = text.all { c ->
+        (c.code >= 32 || c == '\n' || c == '\r' || c == '\t') &&
+            c.code !in 0x7f..0x9f && c.code !in 0x202a..0x202e && c.code !in 0x2066..0x2069
+    }
+
+    private fun patchedText(target: File, action: WorkspaceAction.Patch): String {
+        require(target.isFile && target.length() <= maxFileBytes) { "Patch target missing or too large" }
+        val original = target.readText(Charsets.UTF_8)
+        val first = original.indexOf(action.expected)
+        require(action.expected.isNotEmpty() && first >= 0 && original.indexOf(action.expected, first + action.expected.length) < 0) { "Patch context must occur exactly once" }
+        val updated = original.replaceRange(first, first + action.expected.length, action.replacement)
+        require(updated.toByteArray(Charsets.UTF_8).size <= maxFileBytes) { "Patched file exceeds size limit" }
+        return updated
+    }
+
+    private fun state(target: File): String? {
+        if (!target.exists()) return null
+        require(target.isFile && target.length() <= maxFileBytes)
+        val digest = MessageDigest.getInstance("SHA-256")
+        target.inputStream().use { input ->
+            val bytes = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                val n = input.read(bytes)
+                if (n < 0) break
+                total += n
+                require(total <= maxFileBytes)
+                digest.update(bytes, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun resolve(relative: String, forWrite: Boolean): File {
+        require(relative.isNotBlank() && !File(relative).isAbsolute && relative.length <= 512) { "Path must be relative to workspace" }
+        val rawParts = relative.replace('\\', '/').split('/')
+        require(rawParts.none { it.isBlank() || it.startsWith(".") || !reviewable(it) || it.any { c -> c.code < 32 } }) { "Invalid or hidden workspace path" }
+        var candidate = canonicalRoot
+        for (part in rawParts) {
+            candidate = File(candidate, part)
+            require(!java.nio.file.Files.isSymbolicLink(candidate.toPath())) { "Symbolic links forbidden" }
+        }
+        val checked = candidate.canonicalFile
+        val rootPath = canonicalRoot.path + File.separator
+        require(checked.path.startsWith(rootPath)) { "Path escapes workspace" }
+        if (!forWrite) require(checked.exists()) { "File does not exist" }
+        return checked
+    }
+}
+
+/** Best-effort masking for common credential-shaped values before file data reaches the model/UI. */
+internal object SecretRedactor {
+    private val assignments = Regex("(?i)([\\\"']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|authorization)[\\\"']?\\s*[:=]\\s*)(?:bearer\\s+)?(?:\\\"[^\\\"]*\\\"|'[^']*'|[^\\s,;]+)")
+    private val bearer = Regex("(?i)bearer\\s+[A-Za-z0-9._~+/-]{12,}={0,2}")
+    private val knownTokenShapes = Regex("(?i)\\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{30,})\\b")
+    fun redact(text: String): String = text.replace(assignments, "$1[REDACTED]").replace(bearer, "Bearer [REDACTED]").replace(knownTokenShapes, "[REDACTED_TOKEN]")
+}

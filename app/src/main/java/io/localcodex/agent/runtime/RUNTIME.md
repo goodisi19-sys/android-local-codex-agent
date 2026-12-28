@@ -1,0 +1,8 @@
+# Real embedded local runtime
+
+- Official dependency: `implementation("com.qualcomm.qti:geniex-android:0.10.0")`, published Maven metadata verified at https://repo.maven.apache.org/maven2/com/qualcomm/qti/geniex-android/maven-metadata.xml . The SDK bundles ARM64 native libraries; minSdk 27; ensure native library extraction because SDK initialization imports plugin files from `nativeLibraryDir`.
+- API verified against tag `v0.10.0`: https://github.com/qualcomm/GenieX/tree/v0.10.0/bindings/android/app/src/main/java/com/geniex/sdk . CPU is explicitly requested (`llama_cpp`, `cpu`, `nGpuLayers=0`); no GPU or NPU acceleration claimed. Native SDK loading and actual output remain subject to device testing.
+- Model: official Qwen2.5 1.5B Instruct GGUF, Apache 2.0 model card; pinned commit and raw pointer with exact size/hash: https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/raw/dd26da440ef0330c47919d1ecae0966d24022222/qwen2.5-1.5b-instruct-q4_k_m.gguf . Model is not distributed in the APK.
+- `ModelStore(File(context.filesDir,"models"))`; user explicitly starts `download(ModelCatalog.qwen15b, progress)` on an IO worker. A partial download is removed on failure; file accepted only after precise length and SHA-256 validation. No auth tokens or paid API usage.
+- `EmbeddedGenieX.open(context, store)` on an IO worker returns a real `ChatClient` adapter for the core agent. It builds native model context, applies the model's real chat template, and collects output tokens. Call `close()` when replacing or disposing the model. Never report success until the native SDK returns a completed non-empty output.
+- These are verified API references, not runtime performance measurements. APK build, installation, and physical inference are distinct acceptance gates.

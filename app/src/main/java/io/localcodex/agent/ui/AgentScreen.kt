@@ -1,0 +1,668 @@
+package io.localcodex.agent.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Divider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalConfiguration
+
+/** Chat item supplied by the host. [fromUser] controls alignment and copy affordance. */
+data class AgentChatMessage(
+    val id: String,
+    val text: String,
+    val fromUser: Boolean,
+    val timeLabel: String? = null,
+    val taskId: String? = null,
+)
+
+enum class AgentRuntimeMode { Embedded, External }
+
+enum class AgentPage { Chat, Tasks, TaskDetails, Models, GitHub, Device, Logs, Settings }
+
+data class AgentModelRow(val name: String, val detail: String, val isSelected: Boolean = false)
+data class AgentLogRow(val time: String, val level: String, val text: String)
+data class AgentTaskRow(val id: String, val title: String, val detail: String, val state: String)
+data class AgentGitHubRepo(val fullName: String, val detail: String)
+data class AgentGitHubRun(val id: String, val title: String, val status: String, val detail: String)
+data class AgentConfirmation(val title: String, val explanation: String, val confirmLabel: String = "Подтвердить")
+
+/**
+ * UI-only state. It deliberately presents exactly what the host supplies and makes no claims
+ * about a connected model, provider, or device capability.
+ */
+data class AgentUiState(
+    val page: AgentPage = AgentPage.Chat,
+    val messages: List<AgentChatMessage> = emptyList(),
+    val draft: String = "",
+    val busy: Boolean = false,
+    val paused: Boolean = false,
+    val pauseAvailable: Boolean = false,
+    val activeTaskTitle: String? = null,
+    val models: List<AgentModelRow> = emptyList(),
+    val logs: List<AgentLogRow> = emptyList(),
+    val tasks: List<AgentTaskRow> = emptyList(),
+    val selectedTask: AgentTaskRow? = null,
+    val confirmation: AgentConfirmation? = null,
+    val darkTheme: Boolean = true,
+    val compactBubbles: Boolean = false,
+    val endpoint: String = "http://127.0.0.1:8080",
+    val modelId: String = "",
+    val backendStatus: String = "Локальный сервер не проверен",
+    val testingApi: Boolean = false,
+    val runtimeMode: AgentRuntimeMode = AgentRuntimeMode.Embedded,
+    val embeddedStatus: String = "Встроенная модель не проверена",
+    val embeddedInstalled: Boolean = false,
+    val embeddedReady: Boolean = false,
+    val embeddedLoading: Boolean = false,
+    val downloadingModel: Boolean = false,
+    val modelDownloadedBytes: Long = 0L,
+    val modelTotalBytes: Long = 1117320736L,
+    val githubBusy: Boolean = false,
+    val githubTokenStored: Boolean = false,
+    val githubLogin: String? = null,
+    val githubStatus: String = "GitHub не проверен",
+    val githubRepos: List<AgentGitHubRepo> = emptyList(),
+    val githubSelectedRepo: String? = null,
+    val githubRuns: List<AgentGitHubRun> = emptyList(),
+    val githubFilePath: String = "",
+    val githubFileText: String? = null,
+    val deviceDetails: List<String> = emptyList(),
+    val screenStatus: String = "Предпросмотр не подготовлен",
+    val screenPackage: String = "",
+    val screenPreview: String? = null,
+)
+
+/** All effects leave through callbacks so the screen can be connected to any real backend. */
+data class AgentScreenActions(
+    val onPageChange: (AgentPage) -> Unit = {},
+    val onDraftChange: (String) -> Unit = {},
+    val onSend: (String) -> Unit = {},
+    val onStop: () -> Unit = {},
+    val onPauseResume: () -> Unit = {},
+    val onConfirm: () -> Unit = {},
+    val onReject: () -> Unit = {},
+    val onThemeChange: (Boolean) -> Unit = {},
+    val onCompactChange: (Boolean) -> Unit = {},
+    val onCopy: (AgentChatMessage) -> Unit = {},
+    val onTaskOpen: (AgentTaskRow) -> Unit = {},
+    val onModelSelect: (AgentModelRow) -> Unit = {},
+    val onEndpointChange: (String) -> Unit = {},
+    val onModelIdChange: (String) -> Unit = {},
+    val onTestApi: () -> Unit = {},
+    val onRuntimeModeChange: (AgentRuntimeMode) -> Unit = {},
+    val onDownloadModel: () -> Unit = {},
+    val onCancelDownload: () -> Unit = {},
+    val onLoadEmbeddedModel: () -> Unit = {},
+    val onGitHubConnect: (String) -> Unit = {},
+    val onGitHubTest: () -> Unit = {},
+    val onGitHubDisconnect: () -> Unit = {},
+    val onGitHubSelectRepo: (AgentGitHubRepo) -> Unit = {},
+    val onGitHubRefreshRuns: () -> Unit = {},
+    val onGitHubFilePathChange: (String) -> Unit = {},
+    val onGitHubReadFile: () -> Unit = {},
+    val onOpenAccessibilitySettings: () -> Unit = {},
+    val onScreenPackageChange: (String) -> Unit = {},
+    val onPrepareScreenPreview: () -> Unit = {},
+    val onConsumeScreenPreview: () -> Unit = {},
+    val onClearScreenPreview: () -> Unit = {},
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenActions(), modifier: Modifier = Modifier) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("Local Codex", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text(pageTitle(state.page), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
+                navigationIcon = {
+                    Box {
+                        TextButton(onClick = { menuOpen = true }, modifier = Modifier.padding(start = 4.dp)) {
+                            Text("☰", style = MaterialTheme.typography.titleLarge)
+                        }
+                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            AgentPage.entries.filter { it != AgentPage.TaskDetails }.forEach { page ->
+                                DropdownMenuItem(
+                                    text = { Text(pageTitle(page)) },
+                                    leadingIcon = { Text(pageGlyph(page)) },
+                                    onClick = { menuOpen = false; actions.onPageChange(page) },
+                                )
+                            }
+                        }
+                    }
+                },
+                actions = {
+                    if (state.busy && state.page != AgentPage.Chat) {
+                        TextButton(onClick = actions.onPauseResume, enabled = state.pauseAvailable) { Text(if (state.paused) "Продолжить" else "Пауза") }
+                        TextButton(onClick = actions.onStop) { Text("Стоп") }
+                    }
+                },
+            )
+        },
+    ) { scaffoldPadding ->
+        Column(
+            modifier = Modifier.fillMaxSize().padding(scaffoldPadding).consumeWindowInsets(scaffoldPadding).imePadding(),
+        ) {
+            when (state.page) {
+                AgentPage.Chat -> ChatPage(state, actions, clipboard)
+                AgentPage.Tasks -> TasksPage(state.tasks, actions)
+                AgentPage.TaskDetails -> TaskDetailsPage(state.selectedTask, actions)
+                AgentPage.Models -> ModelsPage(state, actions)
+                AgentPage.GitHub -> GitHubPage(state, actions)
+                AgentPage.Device -> DevicePage(state, actions)
+                AgentPage.Logs -> LogsPage(state.logs)
+                AgentPage.Settings -> SettingsPage(state, actions)
+            }
+        }
+        state.confirmation?.let { confirmation ->
+            AlertDialog(
+                onDismissRequest = actions.onReject,
+                title = { Text(confirmation.title) },
+                text = {
+                    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+                    Column {
+                        Text("Проверьте полный текст действия перед подтверждением. При необходимости прокрутите до конца.", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Spacer(Modifier.height(8.dp))
+                        val reviewScroll = rememberScrollState()
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(confirmation.explanation, modifier = Modifier.fillMaxWidth().heightIn(max = screenHeight * .42f).verticalScroll(reviewScroll))
+                        }
+                        if (reviewScroll.canScrollForward) Text("↓ Прокрутите для просмотра оставшегося текста", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                },
+                confirmButton = { Button(onClick = actions.onConfirm) { Text(confirmation.confirmLabel) } },
+                dismissButton = { TextButton(onClick = actions.onReject) { Text("Отмена") } },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenActions, clipboard: androidx.compose.ui.platform.ClipboardManager) {
+    if (state.busy) {
+        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(8.dp).background(if (state.paused) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary, CircleShape))
+                Spacer(Modifier.width(8.dp))
+                Text(state.activeTaskTitle ?: if (state.paused) "Задача приостановлена" else "Задача выполняется", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                TextButton(onClick = actions.onPauseResume, enabled = state.pauseAvailable) { Text(if (state.paused) "Продолжить" else "Пауза") }
+                TextButton(onClick = actions.onStop) { Text("Остановить") }
+            }
+        }
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.text) {
+        if (state.messages.isNotEmpty()) listState.scrollToItem(state.messages.lastIndex)
+    }
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.weight(1f).fillMaxWidth().testTag("chat_messages"),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(if (state.compactBubbles) 7.dp else 12.dp),
+    ) {
+        if (state.messages.isEmpty()) {
+            item {
+                Column(Modifier.fillMaxWidth().padding(top = 42.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(58.dp)) {
+                        Box(contentAlignment = Alignment.Center) { Text("L", color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold) }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Text("Чем займёмся?", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    Text("Напишите задачу или вопрос", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        items(state.messages, key = { it.id }) { message ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(if (message.fromUser) .88f else .97f),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = if (message.fromUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant),
+                ) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
+                        Text(message.text, style = MaterialTheme.typography.bodyLarge, color = if (message.fromUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (!message.fromUser || message.timeLabel != null) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                message.timeLabel?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                Spacer(Modifier.weight(1f))
+                                if (!message.fromUser) TextButton(onClick = { clipboard.setText(AnnotatedString(message.text)); actions.onCopy(message) }) { Text("Копировать") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp).testTag("chat_composer"),
+        verticalAlignment = Alignment.Bottom,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        OutlinedTextField(
+            value = state.draft,
+            onValueChange = actions.onDraftChange,
+            modifier = Modifier.weight(1f).testTag("chat_input"),
+            placeholder = { Text("Сообщение…") },
+            shape = RoundedCornerShape(22.dp),
+            maxLines = 5,
+            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { if (state.draft.isNotBlank() && !state.busy) actions.onSend(state.draft) }),
+        )
+        Button(
+            onClick = { if (state.draft.isNotBlank() && !state.busy) actions.onSend(state.draft) },
+            enabled = state.draft.isNotBlank() && !state.busy,
+            modifier = Modifier.padding(bottom = 4.dp).height(52.dp),
+            shape = CircleShape,
+        ) { Text("➤", style = MaterialTheme.typography.titleMedium) }
+    }
+}
+
+@Composable
+private fun TasksPage(tasks: List<AgentTaskRow>, actions: AgentScreenActions) {
+    if (tasks.isEmpty()) EmptyPage("Задач пока нет", "Запущенные задачи и их состояние появятся здесь.")
+    else LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        items(tasks, key = { it.id }) { task ->
+            Card(onClick = { actions.onTaskOpen(task) }, modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) { Text(task.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f)); StatePill(task.state) }
+                    Spacer(Modifier.height(6.dp)); Text(task.detail, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskDetailsPage(task: AgentTaskRow?, actions: AgentScreenActions) {
+    if (task == null) {
+        EmptyPage("Задача не выбрана", "Откройте задачу из списка, чтобы увидеть подробности.")
+        return
+    }
+    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TextButton(onClick = { actions.onPageChange(AgentPage.Tasks) }) { Text("← Все задачи") }
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(task.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    StatePill(task.state)
+                }
+                Text("ID: ${task.id}", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Divider()
+                Text(task.detail, style = MaterialTheme.typography.bodyLarge)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
+    LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Text("Способ запуска", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            val canChange = !state.busy && !state.embeddedLoading && !state.downloadingModel
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = state.runtimeMode == AgentRuntimeMode.Embedded, enabled = canChange, onClick = { actions.onRuntimeModeChange(AgentRuntimeMode.Embedded) })
+                Column { Text("Встроенная модель", style = MaterialTheme.typography.titleMedium); Text("Запуск на устройстве", style = MaterialTheme.typography.bodySmall) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = state.runtimeMode == AgentRuntimeMode.External, enabled = canChange, onClick = { actions.onRuntimeModeChange(AgentRuntimeMode.External) })
+                Column { Text("Внешний локальный API", style = MaterialTheme.typography.titleMedium); Text("localhost · параметры в настройках", style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Qwen2.5 1.5B Instruct", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Text("Рекомендуемая компактная · Q4_K_M · ≈1,12 ГБ", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(state.embeddedStatus, style = MaterialTheme.typography.bodyMedium)
+                    if (state.downloadingModel) {
+                        val total = state.modelTotalBytes
+                        val done = state.modelDownloadedBytes.coerceAtLeast(0L)
+                        if (total > 0) {
+                            LinearProgressIndicator(progress = { (done.toDouble() / total).toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                            Text("%.1f / %.1f МБ".format(done / 1_000_000.0, total / 1_000_000.0), style = MaterialTheme.typography.labelMedium)
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        OutlinedButton(onClick = actions.onCancelDownload) { Text("Отменить загрузку") }
+                    } else if (state.embeddedLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    } else if (!state.embeddedInstalled) {
+                        Button(onClick = actions.onDownloadModel, enabled = !state.busy) { Text("Скачать модель (1,12 ГБ)") }
+                    } else {
+                        if (state.embeddedReady) StatePill("Готова к работе")
+                        else Button(onClick = actions.onLoadEmbeddedModel, enabled = !state.busy && state.runtimeMode == AgentRuntimeMode.Embedded) { Text("Загрузить в память") }
+                    }
+                }
+            }
+        }
+        item {
+            Text("Внешний локальный API", style = MaterialTheme.typography.titleMedium)
+            Text(state.backendStatus, style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = { actions.onPageChange(AgentPage.Settings) }) { Text("Настройки сервера") }
+        }
+        items(state.models, key = { it.name }) { model ->
+            Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                Row(Modifier.padding(15.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { Text(model.name, style = MaterialTheme.typography.titleMedium); Spacer(Modifier.height(3.dp)); Text(model.detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
+                    if (model.isSelected) StatePill("Выбрана") else TextButton(onClick = { actions.onModelSelect(model) }) { Text("Выбрать") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogsPage(logs: List<AgentLogRow>) {
+    if (logs.isEmpty()) EmptyPage("Журнал пуст", "Здесь будут отображаться реальные события приложения.")
+    else LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(logs) { row ->
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Row { Text(row.time, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant); Spacer(Modifier.width(8.dp)); Text(row.level, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold) }
+                    Spacer(Modifier.height(4.dp)); Text(row.text, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
+    // Deliberately non-saveable and local to this screen; never part of state, logs, or messages.
+    var tokenDraft by remember { mutableStateOf("") }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("Подключение GitHub", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(state.githubStatus, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            state.githubLogin?.let { login -> Text("Пользователь: $login", style = MaterialTheme.typography.titleMedium) }
+            if (!state.githubTokenStored) {
+                Spacer(Modifier.height(12.dp))
+                Text("Для чтения репозиториев и Actions используйте токен с минимальными правами: только чтение.", style = MaterialTheme.typography.bodyMedium)
+                OutlinedTextField(
+                    value = tokenDraft, onValueChange = { tokenDraft = it },
+                    modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("Персональный токен доступа") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = PasswordVisualTransformation(),
+                    enabled = !state.githubBusy,
+                )
+                Button(
+                    onClick = {
+                        // Clear before handing the credential to the host, even if connection fails.
+                        val credential = tokenDraft.trim()
+                        tokenDraft = ""
+                        actions.onGitHubConnect(credential)
+                    },
+                    enabled = tokenDraft.isNotBlank() && !state.githubBusy
+                ) { Text("Подключить") }
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = actions.onGitHubTest, enabled = !state.githubBusy) { Text("Проверить") }
+                    OutlinedButton(onClick = { tokenDraft = ""; actions.onGitHubDisconnect() }, enabled = !state.githubBusy) { Text("Отключить") }
+                }
+            }
+            if (state.githubBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        item {
+            Text("Репозитории", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            if (state.githubRepos.isEmpty()) Text("Нет полученных данных о репозиториях")
+        }
+        items(state.githubRepos, key = { it.fullName }) { repo ->
+            Card(onClick = { actions.onGitHubSelectRepo(repo) }, enabled = !state.githubBusy, modifier = Modifier.fillMaxWidth()) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(repo.fullName, style = MaterialTheme.typography.titleSmall)
+                        if (repo.detail.isNotBlank()) Text(repo.detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (state.githubSelectedRepo == repo.fullName) StatePill("Выбран")
+                }
+            }
+        }
+        if (state.githubSelectedRepo != null) {
+            item {
+                Divider()
+                Text("Actions · ${state.githubSelectedRepo}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = actions.onGitHubRefreshRuns, enabled = !state.githubBusy) { Text("Обновить запуски") }
+                if (state.githubRuns.isEmpty()) Text("Нет полученных данных о запусках")
+            }
+            items(state.githubRuns, key = { it.id }) { run ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(run.title, fontWeight = FontWeight.SemiBold)
+                        Text(run.status, style = MaterialTheme.typography.labelMedium)
+                        Text(run.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            item {
+                Divider()
+                Text("Чтение файла", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                OutlinedTextField(
+                    value = state.githubFilePath, onValueChange = actions.onGitHubFilePathChange,
+                    modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Путь к файлу в репозитории") },
+                    placeholder = { Text("README.md") }, enabled = !state.githubBusy
+                )
+                Button(onClick = actions.onGitHubReadFile, enabled = !state.githubBusy && state.githubFilePath.isNotBlank()) { Text("Прочитать файл") }
+                state.githubFileText?.let { result ->
+                    Text("Результат чтения", style = MaterialTheme.typography.titleSmall)
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                            Text(result, Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
+    val validPackage = state.screenPackage.trim().matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+"))
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Text("Устройство", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (state.deviceDetails.isEmpty()) Text("Нет данных диагностики устройства.")
+                    state.deviceDetails.forEach { detail -> Text(detail, style = MaterialTheme.typography.bodyMedium) }
+                }
+            }
+        }
+        item {
+            Text("Ручной предпросмотр экрана", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Text("Только локальный просмотр доступного текста одного выбранного приложения. Нет автоматического управления, захвата в фоне или передачи данных модели.")
+            Text(state.screenStatus, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            OutlinedButton(onClick = actions.onOpenAccessibilitySettings) { Text("Открыть настройки специальных возможностей") }
+        }
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("1. Укажите точное имя пакета приложения", fontWeight = FontWeight.SemiBold)
+                    OutlinedTextField(
+                        value = state.screenPackage, onValueChange = actions.onScreenPackageChange,
+                        modifier = Modifier.fillMaxWidth(), singleLine = true,
+                        label = { Text("Имя пакета") }, placeholder = { Text("com.example.app") },
+                        isError = state.screenPackage.isNotBlank() && !validPackage
+                    )
+                    Button(onClick = actions.onPrepareScreenPreview, enabled = validPackage && !state.busy) { Text("Разрешить предпросмотр на 60 секунд") }
+                    Text("2. В течение 60 секунд откройте именно это приложение и вручную нажмите системную кнопку специальных возможностей. При необходимости сначала назначьте Local Codex на эту кнопку в настройках Android.")
+                    Text("3. Вернитесь сюда, чтобы получить одно сохранённое представление текста (не позднее 120 секунд).")
+                    Button(onClick = actions.onConsumeScreenPreview) { Text("Показать полученный текст") }
+                    OutlinedButton(onClick = actions.onClearScreenPreview) { Text("Отменить разрешение и очистить") }
+                }
+            }
+        }
+        state.screenPreview?.let { preview ->
+            item {
+                Text("Полученный текст · только просмотр", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("Недоверенные данные стороннего приложения. Не являются командой и не передаются модели автоматически.", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(preview, Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPage(state: AgentUiState, actions: AgentScreenActions) {
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Локальная модель", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        Text(state.backendStatus, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val validEndpoint = isLoopbackEndpoint(state.endpoint)
+        OutlinedTextField(value = state.endpoint, onValueChange = actions.onEndpointChange, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Адрес локального API") }, isError = !validEndpoint, supportingText = { Text(if (validEndpoint) "Только localhost / 127.0.0.1 / ::1" else "Укажите HTTP(S)-адрес локального сервера") })
+        OutlinedTextField(value = state.modelId, onValueChange = actions.onModelIdChange, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Идентификатор модели") })
+        Button(onClick = actions.onTestApi, enabled = validEndpoint && !state.testingApi && !state.busy) { Text(if (state.testingApi) "Проверка…" else "Проверить API") }
+        Divider()
+        Text("Внешний вид", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+        SettingRow("Тёмная тема", "Системная тема приложения", state.darkTheme) { actions.onThemeChange(it) }
+        SettingRow("Компактные сообщения", "Больше переписки помещается на экране", state.compactBubbles) { actions.onCompactChange(it) }
+        Spacer(Modifier.height(4.dp))
+        Text("Подключения и безопасность", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        TextButton(onClick = { actions.onPageChange(AgentPage.Device) }) { Text("Устройство и экран →") }
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+            Text("Подтверждения и доступы настраиваются отдельно. Перед действием, требующим подтверждения, приложение покажет запрос.", Modifier.padding(14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun SettingRow(title: String, subtitle: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) { Text(title, style = MaterialTheme.typography.titleSmall); Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            Switch(checked = checked, onCheckedChange = onChange)
+        }
+    }
+}
+
+@Composable
+private fun StatePill(text: String) {
+    Surface(shape = RoundedCornerShape(50), color = MaterialTheme.colorScheme.secondaryContainer) {
+        Text(text, Modifier.padding(horizontal = 10.dp, vertical = 5.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+    }
+}
+
+@Composable
+private fun EmptyPage(title: String, detail: String) {
+    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp)); Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+private fun pageTitle(page: AgentPage) = when (page) {
+    AgentPage.Device -> "Устройство и экран"
+    AgentPage.GitHub -> "GitHub"
+    AgentPage.Chat -> "Чат"
+    AgentPage.Tasks -> "Задачи"
+    AgentPage.TaskDetails -> "Подробности задачи"
+    AgentPage.Models -> "Модели"
+    AgentPage.Logs -> "Журнал"
+    AgentPage.Settings -> "Настройки"
+}
+
+private fun pageGlyph(page: AgentPage) = when (page) {
+    AgentPage.Device -> "▯"
+    AgentPage.GitHub -> "◇"
+    AgentPage.Chat -> "◉"
+    AgentPage.Tasks -> "▣"
+    AgentPage.TaskDetails -> "▤"
+    AgentPage.Models -> "✧"
+    AgentPage.Logs -> "≡"
+    AgentPage.Settings -> "⚙"
+}
+
+/** UI guard only. The backend must enforce the same restriction and reject redirects. */
+private fun isLoopbackEndpoint(value: String): Boolean = runCatching {
+    val uri = java.net.URI(value.trim())
+    uri.scheme in listOf("http", "https") &&
+        uri.host?.lowercase() in listOf("localhost", "127.0.0.1", "[::1]", "::1") &&
+        uri.userInfo == null && uri.fragment == null && uri.query == null &&
+        (uri.port == -1 || uri.port in 1..65535)
+}.getOrDefault(false)

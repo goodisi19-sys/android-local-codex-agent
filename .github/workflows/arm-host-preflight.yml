@@ -1,0 +1,56 @@
+name: ARM Linux KVM availability (no model, no system image)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['dev/arm-host-preflight/**']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Record actual runner architecture and KVM readiness
+        shell: bash
+        run: |
+          set -euxo pipefail
+          evidence="$RUNNER_TEMP/arm-host-evidence"
+          mkdir -p "$evidence"
+          uname -a | tee "$evidence/uname.txt"
+          lscpu | tee "$evidence/lscpu.txt"
+          test "$(uname -m)" = aarch64
+          ls -l /dev/kvm | tee "$evidence/kvm-device.txt"
+          test -c /dev/kvm
+          sudo python3 - <<'PY' | tee "$evidence/kvm-api.txt"
+          import os,fcntl
+          fd=os.open('/dev/kvm',os.O_RDWR|os.O_CLOEXEC)
+          try:
+              version=fcntl.ioctl(fd,0xAE00,0)
+              print('KVM_GET_API_VERSION',version)
+              assert version==12
+              # Verify the host can create a VM, not merely open a character node.
+              vm=fcntl.ioctl(fd,0xAE01,0)
+              print('KVM_CREATE_VM succeeded')
+              os.close(vm)
+          finally: os.close(fd)
+          PY
+      - name: Inspect official SDK package availability (metadata only)
+        if: always()
+        run: |
+          set -euxo pipefail
+          evidence="$RUNNER_TEMP/arm-host-evidence"
+          curl -fsSL --max-time 30 https://dl.google.com/android/repository/repository2-3.xml -o "$RUNNER_TEMP/sdk-repository.xml"
+          python3 - "$RUNNER_TEMP/sdk-repository.xml" <<'PY' | tee "$evidence/emulator-packages.txt"
+          import sys,xml.etree.ElementTree as E
+          for p in E.parse(sys.argv[1]).getroot().iter('remotePackage'):
+              if p.attrib.get('path')=='emulator':
+                  print('emulator version', '.'.join(x.text for x in p.find('revision')))
+                  for a in p.findall('archives/archive'):
+                      print(a.findtext('host-os'),a.findtext('host-arch'),a.findtext('complete/url'))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm-host-preflight-evidence
+          path: ${{ runner.temp }}/arm-host-evidence/
+          retention-days: 7

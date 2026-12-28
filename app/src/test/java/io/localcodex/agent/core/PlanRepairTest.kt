@@ -27,7 +27,7 @@ class PlanRepairTest {
                 calls++
                 if(calls==1) ChatReply("""{"type":"tool","tool":"workspace.write","arguments":{"path":"notes.txt","content":"bad","extra":"untrusted-invalid-marker"}}""","test")
                 else {
-                    assertTrue(messages.last().content.contains("Nothing was executed"))
+                    assertTrue(messages.last().content.contains("it was not executed"))
                     assertFalse(messages.any{it.content.contains("untrusted-invalid-marker")})
                     ChatReply("""{"type":"final","text":"Cannot complete safely"}""","test")
                 }
@@ -108,6 +108,30 @@ class PlanRepairTest {
             val turn=BoundedAgentLoop(model,WorkspaceTools(root)).run("write a file")
             assertEquals(AgentTurn.Kind.PARTIAL,turn.kind)
             assertTrue(root.listFiles()!!.isEmpty())
+        } finally {root.deleteRecursively()}
+    }
+    @Test fun repairAfterConfirmationAcknowledgesEarlierVerifiedResult() {
+        val root = Files.createTempDirectory("repair-after-write").toFile()
+        try {
+            var calls=0
+            val model=ChatClient{ messages,_ ->
+                calls++
+                when(calls) {
+                    1 -> ChatReply("""{"type":"tool","tool":"workspace.write","arguments":{"path":"notes.txt","content":"hello"}}""","test")
+                    2 -> ChatReply("""{"type":"tool","tool":"invalid","arguments":{}}""","test")
+                    else -> {
+                        assertTrue(messages.any{it.content.contains("Write complete: notes.txt")})
+                        assertTrue(messages.last().content.contains("Earlier verified results remain valid"))
+                        ChatReply("""{"type":"final","text":"done"}""","test")
+                    }
+                }
+            }
+            val loop=BoundedAgentLoop(model,WorkspaceTools(root))
+            val first=loop.run("write a file")
+            val result=loop.confirmAndContinue(first.confirmation!!.token)
+            assertEquals(AgentTurn.Kind.FINAL,result.kind)
+            assertEquals(listOf("Write complete: notes.txt"),result.verifiedActionResults)
+            assertEquals("hello",File(root,"notes.txt").readText())
         } finally {root.deleteRecursively()}
     }
 }

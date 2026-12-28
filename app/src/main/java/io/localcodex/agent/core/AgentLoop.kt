@@ -73,7 +73,7 @@ class BoundedAgentLoop(
                 if (!formatRepairUsed && stepIndex + 1 < stepsRemaining) {
                     formatRepairUsed = true
                     messages += ChatMessage("assistant", "[Invalid plan omitted]")
-                    messages += ChatMessage("user", "Host validation rejected the plan. Nothing was executed. Return one valid JSON object using only the listed schema and tools.")
+                    messages += ChatMessage("user", "Host validation rejected this invalid plan; it was not executed. Earlier verified results remain valid. Return one valid JSON object using only the listed schema and tools.")
                     return@repeat
                 }
                 return AgentTurn(AgentTurn.Kind.ERROR,"Модель вернула некорректный план; действие не выполнялось.")

@@ -79,4 +79,15 @@ class GitHubScopedToolsTest {
         assertFalse(result.contains("ghp_"))
         assertTrue(result.endsWith("[Limited]"))
     }
+    @Test fun modelReadRejectsDisguisedPrivateKey() {
+        val bytes="-----BEGIN PRIVATE KEY-----\nSENSITIVE_PAYLOAD\n-----END PRIVATE KEY-----".toByteArray()
+        val encoded=java.util.Base64.getEncoder().encodeToString(bytes)
+        val fake=Fake(
+            """{"ref":"refs/heads/dev","object":{"type":"commit","sha":"$head"}}""",
+            """{"tree":{"sha":"$tree"}}""",
+            """{"truncated":false,"tree":[{"type":"blob","mode":"100644","path":"notes.txt","sha":"$blob","size":${bytes.size}}]}""",
+            """{"type":"file","encoding":"base64","path":"notes.txt","sha":"$blob","content":"$encoded"}"""
+        )
+        assertThrows(IllegalArgumentException::class.java){tool(fake).read("notes.txt")}
+    }
 }

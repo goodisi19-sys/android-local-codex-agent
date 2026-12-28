@@ -3,8 +3,7 @@ package io.localcodex.agent.github
 import io.localcodex.agent.core.ScopedAgentTools
 import io.localcodex.agent.core.ScopedMutation
 import io.localcodex.agent.core.SecretRedactor
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
+import io.localcodex.agent.core.SafeTextPolicy
 
 /**
  * Trusted host capability: one fixed repo and development branch, with no model-facing credential,
@@ -83,10 +82,7 @@ class GitHubScopedTools(
         require(entry.sizeBytes in 0..65536) { "File too large for model read" }
         val file = client.file(repo, path, listing.headSha)
         require(file.path == path && file.sha == entry.sha && file.bytes.size.toLong() == entry.sizeBytes) { "File changed from listed snapshot" }
-        val decoded = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
-            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(file.bytes)).toString()
-        require(!decoded.contains('\u0000')) { "Binary text not supported" }
-        val safe = SecretRedactor.redact(decoded)
+        val safe = SafeTextPolicy.fromBytes(file.bytes)
         return safe.take(7800) + if (safe.length > 7800) "\n[File read truncated]" else ""
     }
 

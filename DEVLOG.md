@@ -35,3 +35,4 @@ This is an experimental Android agent, not a released or physically validated pr
 ### 0.10 candidate (2026-12-28)
 - 0.9 ARM build passed; repeated UI smoke found clipboard read null after reply, fixed host copy handler and targeted exact response button/foreground verification; emulator rerun required.
 - Added real allowlisted Toybox diagnostics using stdin, not a shell. Added compact prompt fallback on preflight only; preserve current request and verified results, output limit is partial.
+- Independent security review: fixed model-facing reads of disguised PEM/private-key documents (local and GitHub), invalid UTF-8/control data, bounded read; corrected invalid-plan repair message to preserve prior verified actions. 76/76 integrated host tests, Android CI pending.

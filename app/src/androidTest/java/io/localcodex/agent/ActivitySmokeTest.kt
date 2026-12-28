@@ -4,6 +4,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.test.core.app.ActivityScenario
@@ -72,6 +73,13 @@ class ActivitySmokeTest {
                 ui.onNodeWithTag("external_runtime").performClick()
                 ui.onNodeWithTag("main_menu").performClick()
                 ui.onNodeWithText("Чат").performClick()
+                if (Build.VERSION.SDK_INT >= 30) {
+                    scenario.onActivity { activity ->
+                        val flags = activity.window.insetsController?.systemBarsAppearance ?: error("No insets controller")
+                        assertEquals(0, flags and WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS)
+                        assertEquals(0, flags and WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+                    }
+                }
                 val chat = ui.onNodeWithTag("chat_messages")
                 val closed = chat.getUnclippedBoundsInRoot().let { (it.bottom - it.top).value }
                 screenshot(context, "chat-before")

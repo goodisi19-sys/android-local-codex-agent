@@ -14,6 +14,8 @@ import android.content.Intent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -154,6 +156,14 @@ class MainActivity : ComponentActivity() {
         }
         refreshWorkspace()
         setContent {
+            val dark = state.darkTheme
+            SideEffect {
+                // App theme can differ from the system theme; keep transparent system-bar icons legible.
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = !dark
+                    isAppearanceLightNavigationBars = !dark
+                }
+            }
             MaterialTheme(colorScheme = if(state.darkTheme) darkColorScheme() else lightColorScheme()) {
                 AgentScreen(state, AgentScreenActions(
                     onPageChange = { state = state.copy(page = it); if(it==AgentPage.Logs) refreshVerifiedReceipts() },

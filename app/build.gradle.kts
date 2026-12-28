@@ -12,8 +12,8 @@ android {
         applicationId = "io.localcodex.agent"
         minSdk = 27
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2-alpha"
+        versionCode = 3
+        versionName = "0.3-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildFeatures { compose = true }

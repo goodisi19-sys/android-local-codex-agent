@@ -1,0 +1,46 @@
+package io.localcodex.agent.github
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class GitHubScopedToolsTest {
+    private val head = "a".repeat(40)
+    private val tree = "b".repeat(40)
+    private val blob = "c".repeat(40)
+    private class Fake(vararg val responses: String) : GitHubTransport {
+        val requests = mutableListOf<GitHubRequest>()
+        override fun execute(request: GitHubRequest): GitHubResponse {
+            requests += request
+            return GitHubResponse(200, emptyMap(), responses[requests.size - 1].toByteArray())
+        }
+    }
+    private fun tool(fake: Fake) = GitHubScopedTools(GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, fake), RepoRef("owner", "repo"), "dev")
+    @Test fun traversalAndSensitivePathsRejectedBeforeNetwork() {
+        val fake = Fake()
+        val adapter = tool(fake)
+        for (path in listOf("../x", "x/../y", "x/./y", "x\\y", "/x", ".env.local", "src/id_rsa", "secret.pem")) {
+            try { adapter.read(path); fail("Invalid path accepted") } catch (_: IllegalArgumentException) {}
+        }
+        try { adapter.prepareCommit(".github/workflows/build.yml", "x", "msg"); fail("Hidden mutation accepted") } catch (_: IllegalArgumentException) {}
+        assertTrue(fake.requests.isEmpty())
+    }
+
+    @Test fun readUsesFixedScopeAndPinnedSnapshotAndMasksToken() {
+        val token = "ghp_abcdefghijklmnopqrstuvwxyz123456"
+        val data = "val token = \"$token\""
+        val bytes = data.toByteArray()
+        val encoded = java.util.Base64.getEncoder().encodeToString(bytes)
+        val fake = Fake(
+            """{"object":{"sha":"$head"}}""",
+            """{"tree":{"sha":"$tree"}}""",
+            """{"truncated":false,"tree":[{"type":"blob","mode":"100644","path":"src.kt","sha":"$blob","size":${bytes.size}}]}""",
+            """{"type":"file","encoding":"base64","path":"src.kt","sha":"$blob","content":"$encoded"}"""
+        )
+        val result = tool(fake).read("src.kt")
+        assertFalse(result.contains(token))
+        assertTrue(result.contains("REDACTED"))
+        assertTrue(fake.requests.all { it.url.startsWith("https://api.github.com/repos/owner/repo/") })
+        assertTrue(fake.requests.first().url.endsWith("/git/ref/heads/dev"))
+        assertTrue(fake.requests.last().url.endsWith("/contents/src.kt?ref=$head"))
+    }
+}

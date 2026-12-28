@@ -9,3 +9,7 @@ Package: `io.localcodex.agent.core` (no Android/UI dependencies).
 5. Treat all model text as untrusted display content. Do not execute it as code/HTML. Agent loop caps tool rounds and file output; the confirmation UI is outside model control.
 
 This is core-only. Host app wiring, Android permissions, UI, local model runtime loading, and instrumentation/device verification remain the integrating app's responsibility.
+
+## Scoped repository tools
+
+Host injects a `ScopedAgentTools` in the loop constructor using the explicitly selected repository and development branch. Model cannot choose destination, credentials, branch, URL, or arbitrary endpoints. Supported operations: list, read path, prepare one full file commit, prepare one workflow dispatch. Read adapter entries must be redacted and bounded by host; model data is labeled untrusted. Mutation adapter returns `ScopedMutation(preview, commit, revoke)` with immutable captured inputs; complete destination preview must identify selected repository/branch and stale-state checks, and callback must check cancellation before submitting the remote mutation. Core adds exact payload preview, random one-use 120-second token, same `confirm(token,cancelled)` direct execution and `reject(token)` revocation. After submit, network failure is ambiguous; never assert success unless remote confirms. Revocation callback runs on rejection, expired use/pruning, aborted preparation, or completion.

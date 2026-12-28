@@ -82,15 +82,16 @@ class MainActivity : ComponentActivity() {
                     onEmbeddedModelChange = { id -> if(ModelCatalog.models.any { it.id==id }) { prefs.edit().putString("embeddedModel",id).apply(); changeEmbedded(id,state.embeddedBackend) } },
                     onEmbeddedBackendChange = { name -> if(name in setOf("CPU","GPU")) { prefs.edit().putString("embeddedBackend",name).apply(); changeEmbedded(state.embeddedModelId,name) } },
                     onBenchmarkEmbedded = { benchmarkEmbedded() },
+                    onGitHubAgentEnabled = { enabled -> if(!state.busy && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
                     onGitHubConnect = { credential -> connectGithub(credential) },
                     onGitHubTest = { connectGithub(null) },
-                    onGitHubDisconnect = { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null) },
-                    onGitHubSelectRepo = { repo -> state = state.copy(githubSelectedRepo=repo.fullName,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null); githubRuns() },
+                    onGitHubDisconnect = { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null) },
+                    onGitHubSelectRepo = { repo -> state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null); githubRuns() },
                     onGitHubRefreshRuns = { githubRuns() },
                     onGitHubFilePathChange = { state = state.copy(githubFilePath=it,githubFileText=null) },
                     onGitHubReadFile = { githubFile() },
-                    onGitHubBaseBranchChange = { state = state.copy(githubBaseBranch=it) },
-                    onGitHubDevBranchChange = { state = state.copy(githubDevBranch=it,githubOldContent=null,githubNewContent="") },
+                    onGitHubBaseBranchChange = { state = state.copy(githubAgentEnabled=false,githubBaseBranch=it) },
+                    onGitHubDevBranchChange = { state = state.copy(githubAgentEnabled=false,githubDevBranch=it,githubOldContent=null,githubNewContent="") },
                     onGitHubEditPathChange = { state = state.copy(githubEditPath=it,githubOldContent=null,githubNewContent="") },
                     onGitHubNewContentChange = { state = state.copy(githubNewContent=it) },
                     onGitHubCommitMessageChange = { state = state.copy(githubCommitMessage=it) },
@@ -114,7 +115,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectGithub(credential: String?) {
-        if(state.githubBusy) return
+        if(state.githubBusy || state.busy || state.confirmation!=null) return
         state = state.copy(githubBusy=true,githubStatus="Проверка GitHub…")
         uiScope.launch {
             val result = withContext(Dispatchers.IO) { runCatching {
@@ -301,7 +302,11 @@ class MainActivity : ComponentActivity() {
         run(text, c, history)
     }
     private fun run(text: String, c: ChatClient, history: List<ChatMessage>) {
-        val loop = BoundedAgentLoop(c, workspace)
+        val repo=selectedRepo()
+        val adapter = if(state.githubAgentEnabled && state.githubLogin!=null && repo!=null) {
+            runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim()) }.getOrNull()
+        } else null
+        val loop = BoundedAgentLoop(c, workspace, scopedTools=adapter)
         perform(loop) { cancel -> loop.run(text, cancelled=cancel::get,history=history) }
     }
     private fun perform(loop: BoundedAgentLoop, action: (AtomicBoolean) -> AgentTurn) {
@@ -328,7 +333,7 @@ class MainActivity : ComponentActivity() {
                     val req = result.confirmation ?: return@launch
                     pending = Pending(req.token,loop)
                     checkpoint(TaskPhase.AWAITING_CONFIRMATION)
-                    state = state.copy(confirmation = AgentConfirmation("Подтверждение записи",req.summary))
+                    state = state.copy(confirmation = AgentConfirmation("Подтверждение действия",req.summary))
                 }
                 else -> { checkpoint(if(result.kind == AgentTurn.Kind.ERROR) TaskPhase.FAILED else TaskPhase.COMPLETED); append(result.text,false) }
             }

@@ -149,4 +149,28 @@ class GitHubClientTest {
         assertTrue(t.requests.last().url.contains("/actions/runs/42/artifacts"))
         assertTrue(t.requests.none { it.url.endsWith("/zip") })
     }
+
+    @Test fun listFilesIsBoundToBranchTreeAndExcludesUnsafePaths() {
+        val head = "a".repeat(40)
+        val tree = "b".repeat(40)
+        val blob = "c".repeat(40)
+        val t = FakeTransport(
+            response(200, "{\"object\":{\"sha\":\"$head\"}}"),
+            response(200, "{\"tree\":{\"sha\":\"$tree\"}}"),
+            response(200, """{"truncated":false,"tree":[
+                {"type":"blob","mode":"100644","path":"src/main.kt","sha":"$blob","size":10},
+                {"type":"blob","mode":"100644","path":"../escape","sha":"$blob","size":1},
+                {"type":"blob","mode":"100644","path":".env","sha":"$blob","size":1},
+                {"type":"blob","mode":"120000","path":"link","sha":"$blob","size":1},
+                {"type":"blob","mode":"100644","path":"README.md","sha":"$blob","size":1}
+            ]}"""))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
+        val result = client.listFiles(RepoRef("owner", "repo"), "feature/x", 1)
+        assertEquals(head, result.headSha)
+        assertEquals(listOf("src/main.kt"), result.files.map { it.path })
+        assertTrue(result.truncated)
+        assertTrue(t.requests[0].url.endsWith("/git/ref/heads/feature%2Fx"))
+        assertTrue(t.requests[1].url.endsWith("/git/commits/$head"))
+        assertTrue(t.requests[2].url.endsWith("/git/trees/$tree?recursive=1"))
+    }
 }

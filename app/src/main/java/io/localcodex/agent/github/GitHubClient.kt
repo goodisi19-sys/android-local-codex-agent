@@ -55,25 +55,30 @@ class GitHubClient(
     }
 
     /** Host calls only after the user explicitly accepts the displayed preview. Token is consumed once. */
-    fun executeApproved(token: String): GitHubMutationResult {
+    fun executeApproved(token: String, cancelled: () -> Boolean = { false }): GitHubMutationResult {
         val preview = synchronized(pending) { pending.remove(token) }?.takeIf { System.nanoTime() - it.first <= 300_000_000_000L }?.second
             ?: error("Review expired or already used")
+        check(!cancelled()) { "Operation cancelled" }
         requireDevBranch(preview.repo, preview.branch)
+        check(!cancelled()) { "Operation cancelled" }
         return when (preview) {
             is GitHubMutationPreview.Commit -> {
                 val fields = linkedMapOf<String, JsonValue>("message" to Json.str(preview.message), "branch" to Json.str(preview.branch), "content" to Json.str(java.util.Base64.getEncoder().encodeToString(preview.content.toByteArray(Charsets.UTF_8))))
                 preview.baseSha?.let { fields["sha"] = Json.str(it) }
+                check(!cancelled()) { "Operation cancelled" }
                 val result = request("PUT", repoPath(preview.repo, "/contents/${encodedPath(preview.path)}"), Json.stringify(JsonValue.Obj(fields)).toByteArray(Charsets.UTF_8), setOf(200,201,409,422))
                 check(result.status in setOf(200,201)) { "GitHub edit conflict or rejected request; obtain a fresh preview" }
                 val sha = Json.parse(result.body.toString(Charsets.UTF_8)).asObject().getValue("commit").asObject().requiredString("sha")
                 GitHubMutationResult("commit", sha)
             }
             is GitHubMutationPreview.Branch -> {
+                check(!cancelled()) { "Operation cancelled" }
                 postJson(repoPath(preview.repo, "/git/refs"), Json.obj("ref" to Json.str("refs/heads/${preview.branch}"), "sha" to Json.str(preview.baseSha)))
                 GitHubMutationResult("branch", preview.baseSha)
             }
             is GitHubMutationPreview.Dispatch -> {
                 check(branchSha(preview.repo, preview.branch) == preview.baseSha) { "Branch changed; obtain a fresh preview" }
+                check(!cancelled()) { "Operation cancelled" }
                 sendDispatch(preview.repo, preview.workflow, preview.branch, preview.inputs)
                 GitHubMutationResult("dispatch", null)
             }
@@ -128,6 +133,30 @@ class GitHubClient(
         require(encoded.length <= MAX_FILE_B64) { "File exceeds size limit" }
         val bytes = try { java.util.Base64.getDecoder().decode(encoded) } catch (_: IllegalArgumentException) { error("Invalid content encoding") }
         return GitHubFile(o.requiredString("path"), o.optionalString("sha") ?: "", bytes)
+    }
+
+    /** Returns regular file paths only at a fixed explicit repo/branch snapshot. */
+    fun listFiles(repo: RepoRef, branch: String, limit: Int = 200): GitHubTreeListing {
+        validateRepo(repo); validateBranch(branch); require(limit in 1..500) { "Invalid listing limit" }
+        val head = branchSha(repo, branch)
+        val commit = getJson(repoPath(repo, "/git/commits/$head")).asObject()
+        val tree = commit.getValue("tree").asObject().requiredString("sha")
+        require(tree.matches(Regex("[0-9a-f]{40}"))) { "Invalid tree SHA" }
+        val result = getJson(repoPath(repo, "/git/trees/$tree?recursive=1")).asObject()
+        val values = (result["tree"] as? JsonValue.Arr)?.values ?: error("Invalid tree response")
+        val files = mutableListOf<GitHubTreeEntry>()
+        var capped = false
+        for (value in values) {
+            val entry = value.asObject()
+            if (entry.optionalString("type") != "blob" || entry.optionalString("mode") !in setOf("100644","100755")) continue
+            val path = entry.requiredString("path")
+            if (!runCatching { validatePath(path); isModelReadablePath(path) }.getOrDefault(false)) continue
+            if (files.size == limit) { capped = true; break }
+            val sha = entry.requiredString("sha")
+            if (!sha.matches(Regex("[0-9a-f]{40}"))) continue
+            files += GitHubTreeEntry(path, sha, entry.requiredLong("size"))
+        }
+        return GitHubTreeListing(head, files.toList(), capped || result.optionalBool("truncated") != false)
     }
 
     fun workflowRuns(repo: RepoRef, page: Int = 1, perPage: Int = 30): List<WorkflowRun> {
@@ -299,6 +328,19 @@ data class WorkflowArtifact(val repo: RepoRef, val runId: Long, val id: Long, va
 data class RepoRef(val owner: String, val name: String)
 data class GitHubUser(val login: String, val id: Long, val name: String?)
 data class GitHubRepo(val owner: String, val name: String, val fullName: String, val defaultBranch: String, val isPrivate: Boolean)
+data class GitHubTreeEntry(val path: String, val sha: String, val sizeBytes: Long)
+data class GitHubTreeListing(val headSha: String, val files: List<GitHubTreeEntry>, val truncated: Boolean)
+
+/** Conservative path filter for model-facing source tools; direct trusted UI reads remain separate. */
+internal fun isModelReadablePath(path: String): Boolean {
+    val components = path.split('/')
+    return components.none { segment ->
+        val name = segment.lowercase()
+        name in setOf(".", "..", ".git", ".ssh", ".aws", ".gnupg", ".npmrc", ".pypirc", "credentials", "credentials.json", "secrets", "secrets.json", "local.properties", "keystore.properties") ||
+            name.startsWith(".env") || name.endsWith(".pem") || name.endsWith(".key") || name.endsWith(".p12") || name.endsWith(".jks") || name.endsWith(".keystore") || name.startsWith("id_rsa") || name.startsWith("id_ed25519")
+    }
+}
+
 data class GitHubFile(val path: String, val sha: String, val bytes: ByteArray)
 data class WorkflowRun(val id: Long, val name: String, val status: String, val conclusion: String?, val htmlUrl: String)
 fun interface GitHubTokenProvider { fun token(): String? }

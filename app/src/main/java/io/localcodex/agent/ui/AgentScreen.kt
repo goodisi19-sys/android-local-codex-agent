@@ -122,6 +122,7 @@ data class AgentUiState(
     val benchmarking: Boolean = false,
     val benchmarkSummary: String? = null,
     val githubBusy: Boolean = false,
+    val githubAgentEnabled: Boolean = false,
     val githubTokenStored: Boolean = false,
     val githubLogin: String? = null,
     val githubStatus: String = "GitHub не проверен",
@@ -172,6 +173,7 @@ data class AgentScreenActions(
     val onEmbeddedBackendChange: (String) -> Unit = {},
     val onBenchmarkEmbedded: () -> Unit = {},
     val onClearChat: () -> Unit = {},
+    val onGitHubAgentEnabled: (Boolean) -> Unit = {},
     val onGitHubConnect: (String) -> Unit = {},
     val onGitHubTest: () -> Unit = {},
     val onGitHubDisconnect: () -> Unit = {},
@@ -623,6 +625,14 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                 }
             }
             item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Доступ агента к выбранной ветке")
+                        Text("${state.githubSelectedRepo} · ${state.githubDevBranch.ifBlank { "не выбрана" }}", style=MaterialTheme.typography.bodySmall)
+                    }
+                    Switch(checked = state.githubAgentEnabled, onCheckedChange=actions.onGitHubAgentEnabled, enabled=!state.githubBusy && !state.busy && state.githubLogin != null && state.githubDevBranch.isNotBlank() && state.githubDevBranch != state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master"))
+                }
+                Text("Модель может читать указанный репозиторий и предложить коммит. Любой сетевой запрос записи требует отдельного подтверждения.", style=MaterialTheme.typography.bodySmall)
                 GitHubManualEditor(state, actions)
                 Divider()
                 Text("Чтение файла", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)

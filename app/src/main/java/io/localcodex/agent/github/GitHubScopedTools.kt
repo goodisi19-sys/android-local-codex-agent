@@ -1,0 +1,89 @@
+package io.localcodex.agent.github
+
+import io.localcodex.agent.core.ScopedAgentTools
+import io.localcodex.agent.core.ScopedMutation
+import io.localcodex.agent.core.SecretRedactor
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+
+/**
+ * Trusted host capability: one fixed repo and development branch, with no model-facing credential,
+ * URL, branch, repo, or approval token parameter. Mutations freeze on the client and are executed
+ * only when the core's independent confirmation gate calls the captured callback.
+ */
+class GitHubScopedTools(
+    private val client: GitHubClient,
+    private val repo: RepoRef,
+    private val branch: String,
+) : ScopedAgentTools {
+    init { require(branch.isNotBlank() && branch.lowercase() !in setOf("main","master")) }
+
+    override fun list(): String {
+        val listing = client.listFiles(repo, branch, 500)
+        val rows = listing.files.joinToString("\n") { "${it.path} (${it.sizeBytes} B)" }
+        return SecretRedactor.redact(rows).take(7600) +
+            if (listing.truncated || rows.length > 7600) "\n[Listing limited; more files may exist]" else ""
+    }
+
+    override fun read(path: String): String {
+        checkPath(path, mutation = false)
+        val listing = client.listFiles(repo, branch, 500)
+        val entry = listing.files.firstOrNull { it.path == path } ?: error("File is outside bounded regular-file listing")
+        require(entry.sizeBytes in 0..65536) { "File too large for model read" }
+        val file = client.file(repo, path, listing.headSha)
+        require(file.path == path && file.sha == entry.sha && file.bytes.size.toLong() == entry.sizeBytes) { "File changed from listed snapshot" }
+        val decoded = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(file.bytes)).toString()
+        require(!decoded.contains('\u0000')) { "Binary text not supported" }
+        val safe = SecretRedactor.redact(decoded)
+        return safe.take(7800) + if (safe.length > 7800) "\n[File read truncated]" else ""
+    }
+
+    override fun prepareCommit(path: String, content: String, message: String): ScopedMutation {
+        checkPath(path, mutation = true)
+        require(content.length <= 8000 && message.length in 1..160 && reviewable(content) && reviewable(message))
+        require(SecretRedactor.redact(content) == content && SecretRedactor.redact(message) == message)
+        val listing = client.listFiles(repo, branch, 500)
+        val entry = listing.files.firstOrNull { it.path == path }
+        val preview = client.prepareCommit(repo, branch, path, content, message)
+        try {
+            // Refuse ambiguous existing non-regular file or absent entry in a truncated listing.
+            require(if (entry != null) preview.baseSha == entry.sha else preview.baseSha == null && !listing.truncated) { "File not a reviewed regular entry or branch changed" }
+            val old = preview.oldContent
+            require(old == null || reviewable(old) && SecretRedactor.redact(old) == old) { "Existing content is not safe to review" }
+            // Core already shows complete new text and commit message. This supplies exact target and old contents.
+            val text = "Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nПуть: $path\nSHA файла: ${preview.baseSha ?: "новый файл"}\nДо изменения:\n${old ?: "[не существует]"}"
+            require(text.length <= 8000 && SecretRedactor.redact(text) == text)
+            return ScopedMutation(text, commit = { cancelled -> execute(preview, cancelled) }, revoke = { client.rejectPreview(preview.token) })
+        } catch (e: Exception) {
+            client.rejectPreview(preview.token); throw e
+        }
+    }
+
+    override fun prepareDispatch(workflow: String): ScopedMutation {
+        require(workflow.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")) && (workflow.endsWith(".yml") || workflow.endsWith(".yaml")))
+        val preview = client.prepareDispatch(repo, workflow, branch)
+        val text = "Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nSHA: ${preview.baseSha}\nWorkflow: $workflow\nВходные параметры: отсутствуют"
+        return ScopedMutation(text, commit = { cancelled -> execute(preview, cancelled) }, revoke = { client.rejectPreview(preview.token) })
+    }
+
+    private fun execute(preview: GitHubMutationPreview, cancelled: () -> Boolean): String {
+        if (cancelled()) {
+            client.rejectPreview(preview.token)
+            error("Operation cancelled")
+        }
+        val result = client.executeApproved(preview.token, cancelled)
+        return "GitHub API подтвердил ${result.operation}" + (result.commitSha?.let { ", SHA: $it" } ?: "")
+    }
+
+    private fun checkPath(path: String, mutation: Boolean) {
+        require(path.length in 1..512 && reviewable(path) && path.none { it.isISOControl() || it == '\\' || it == ':' })
+        require(path.split('/').none { it.isBlank() || it == "." || it == ".." })
+        require(isModelReadablePath(path) && SecretRedactor.redact(path) == path) { "Sensitive path forbidden" }
+        if (mutation) require(path.split('/').none { it.startsWith(".") }) { "Hidden paths cannot be edited" }
+    }
+    private fun reviewable(text: String): Boolean = text.all { c ->
+        (c.code >= 32 || c == '\n' || c == '\r' || c == '\t') &&
+            c.code !in 0x7f..0x9f && c.code !in 0x202a..0x202e && c.code !in 0x2066..0x2069
+    }
+}

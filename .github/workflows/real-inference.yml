@@ -1,0 +1,121 @@
+name: Real model Android UI smoke (host CPU)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['dev/real-inference/**']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Download and verify official pinned llama.cpp CPU server
+        run: |
+          set -euxo pipefail
+          curl -fL --retry 2 --connect-timeout 15 --max-time 180 'https://github.com/ggml-org/llama.cpp/releases/download/b11147/llama-b11147-bin-ubuntu-x64.tar.gz' -o "$RUNNER_TEMP/llama-cpu.tar.gz"
+          echo "e595f4cf393b3c9846a19bea6cf4bc24ae97982aecd7042de92de99c0ed320bd  $RUNNER_TEMP/llama-cpu.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/llama-cpu.tar.gz" -C "$RUNNER_TEMP"
+          LD_LIBRARY_PATH="$RUNNER_TEMP/llama-b11147" "$RUNNER_TEMP/llama-b11147/llama-server" --version
+      - name: Download exact Qwen3 4B model used by production catalog
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/real-model-evidence"
+          model="$RUNNER_TEMP/Qwen3-4B-Instruct-2507-Q3_K_S.gguf"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 900 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q3_K_S.gguf' -o "$model"
+          test "$(stat -c %s "$model")" = 1886997600
+          echo "0ce20058cc0ed6b6c9213bb383589327e458c12ffce0842fc96867042d669c75  $model" | sha256sum -c
+          printf '%s\n' '0ce20058cc0ed6b6c9213bb383589327e458c12ffce0842fc96867042d669c75' > "$RUNNER_TEMP/real-model-evidence/model.sha256"
+      - name: Install official Android emulator and SDK
+        run: |
+          set -euxo pipefail
+          manager="$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          test -c /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/local-codex-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo no | "$(dirname "$manager")/avdmanager" create avd --force -n local-codex-smoke -p "$ANDROID_AVD_HOME/local-codex-smoke.avd" -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+          config="$ANDROID_AVD_HOME/local-codex-smoke.avd/config.ini"
+          test -f "$config"
+          sed -i '/^hw.keyboard=/d' "$config"
+          printf '\nhw.keyboard=no\n' >> "$config"
+      - name: Launch emulator and wait for Android
+        run: |
+          set -euxo pipefail
+          nohup "$ANDROID_HOME/emulator/emulator" -avd local-codex-smoke -memory 6144 -cores 2 -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb shell input keyevent 82
+          adb shell wm size 1080x1920
+          adb shell wm density 420
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell settings put secure show_ime_with_hard_keyboard 1
+          adb shell ime list -s
+          ime="$(adb shell ime list -s | tr -d '\r' | grep -E 'com.google.android.inputmethod.latin|com.android.inputmethod.latin' | head -n 1 || true)"
+          if [ -n "$ime" ]; then adb shell ime enable "$ime"; adb shell ime set "$ime"; fi
+          adb shell settings get secure default_input_method
+      - name: Start real model under separate 4 GiB cgroup limit
+        run: |
+          set -euxo pipefail
+          free -m
+          sudo systemd-run --unit=localcodex-llama --uid="$USER" --property=MemoryAccounting=yes --property=MemoryMax=4G --property=MemorySwapMax=0 --property=StandardOutput=append:"$RUNNER_TEMP/real-model-evidence/llama-server.log" --property=StandardError=inherit --setenv=LD_LIBRARY_PATH="$RUNNER_TEMP/llama-b11147" --working-directory="$RUNNER_TEMP" "$RUNNER_TEMP/llama-b11147/llama-server" -m "$RUNNER_TEMP/Qwen3-4B-Instruct-2507-Q3_K_S.gguf" --host 127.0.0.1 --port 18080 --alias qwen3-4b-instruct-2507-q3_k_s --ctx-size 2048 --parallel 1 --threads 4 --n-gpu-layers 0 --temp 0 --reasoning off --jinja
+          timeout 120 bash -c 'until curl --fail --silent http://127.0.0.1:18080/health >/dev/null; do sleep 2; done'
+          systemctl show localcodex-llama -p MemoryMax -p MemorySwapMax -p MemoryCurrent -p MemoryPeak | tee "$RUNNER_TEMP/real-model-evidence/host-memory-start.txt"
+          adb reverse tcp:18080 tcp:18080
+          # Requested Android offline radios; record routing evidence, no claim of network isolation.
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb shell cat /proc/meminfo > "$RUNNER_TEMP/real-model-evidence/android-memory-start.txt"
+          adb shell ip route show table all > "$RUNNER_TEMP/real-model-evidence/android-routes.txt"
+          adb shell dumpsys connectivity > "$RUNNER_TEMP/real-model-evidence/android-connectivity.txt"
+      - name: Test real activity using actual host Qwen3 4B
+        run: |
+          set -euxo pipefail
+          gradle --no-daemon -PemulatorSmoke=true :app:assembleDebug :app:assembleDebugAndroidTest
+          app="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          test_apk="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' -print -quit)"
+          test -f "$app" && test -f "$test_apk"
+          adb install -r "$app"
+          adb install -r "$test_apk"
+          mkdir -p "$RUNNER_TEMP/smoke"
+          adb shell am instrument -w -r -e realInference true -e class io.localcodex.agent.RealInferenceActivityTest io.localcodex.agent.smoke.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/real-model-evidence/instrumentation.txt"
+          grep -Eq '^OK \(2 tests\)' "$RUNNER_TEMP/real-model-evidence/instrumentation.txt"
+      - name: Capture logs and final UI
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/real-model-evidence"
+          systemctl show localcodex-llama -p MemoryMax -p MemorySwapMax -p MemoryCurrent -p MemoryPeak > "$RUNNER_TEMP/real-model-evidence/host-memory-end.txt" || true
+          adb shell cat /proc/meminfo > "$RUNNER_TEMP/real-model-evidence/android-memory-end.txt" || true
+          adb shell dumpsys meminfo io.localcodex.agent.smoke > "$RUNNER_TEMP/real-model-evidence/android-app-memory.txt" || true
+          adb logcat -d -s RealInferenceTest:I > "$RUNNER_TEMP/real-model-evidence/metrics.txt" || true
+          sudo systemctl stop localcodex-llama || true
+          for n in chat-before chat-keyboard chat-answer chat-failure chat-copy; do
+            adb exec-out run-as io.localcodex.agent.smoke cat "files/$n.png" > "$RUNNER_TEMP/smoke/$n.png" || rm -f "$RUNNER_TEMP/smoke/$n.png"
+            test "$(head -c 4 "$RUNNER_TEMP/smoke/$n.png" | od -An -tx1 | tr -d ' \n')" = 89504e47 || rm -f "$RUNNER_TEMP/smoke/$n.png"
+          done
+          adb logcat -d > "$RUNNER_TEMP/smoke/logcat.txt" || true
+          adb exec-out screencap -p > "$RUNNER_TEMP/smoke/screen.png" || true
+          cp "$RUNNER_TEMP/emulator.log" "$RUNNER_TEMP/smoke/" || true
+          adb emu kill || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-model-emulator-test-evidence
+          path: |
+            app/build/reports/androidTests/
+            app/build/outputs/androidTest-results/
+            ${{ runner.temp }}/smoke/
+            ${{ runner.temp }}/real-model-evidence/

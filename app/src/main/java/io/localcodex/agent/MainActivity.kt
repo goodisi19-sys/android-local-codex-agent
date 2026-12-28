@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity() {
     private var stopTask: Job? = null
     private var activeTaskId: String? = null
     private var activeUsesRuntime = false
+    private var activeLoop: BoundedAgentLoop? = null
     private val DIRECT_RESULT_PREFIX = "Результат локального инструмента (без модели):\n"
     private var stopped: AtomicBoolean? = null
     private var pauseFlag=AtomicBoolean(false)
@@ -705,6 +706,7 @@ class MainActivity : ComponentActivity() {
         val tid=resumeTaskId ?: UUID.randomUUID().toString()
         activeTaskId=tid
         activeUsesRuntime=loop!=null
+        activeLoop=loop
         state = state.copy(busy=true,paused=false,pauseAvailable=allowPause,activeTaskTitle=operationTitle,confirmation=null,
             tasks=(if(resumeTaskId!=null && state.tasks.any{it.id==tid}) state.tasks.map{if(it.id==tid)it.copy(state="Выполняется") else it} else (listOf(AgentTaskRow(tid,operationTitle,if(loop==null) "Чтение без модели" else "Модель и инструменты","Выполняется"))+state.tasks).take(30)))
         logEvent("INFO","Задача запущена: ${if(loop==null) "локальный инструмент чтения" else if(state.runtimeMode==AgentRuntimeMode.Embedded) state.embeddedModelId else "localhost"}")
@@ -714,6 +716,7 @@ class MainActivity : ComponentActivity() {
                 try { action(cancel) } catch (_:Exception) { AgentTurn(AgentTurn.Kind.ERROR,"Операция завершилась ошибкой") }
             }
             stopTask?.join()
+            activeLoop=null
             for(verified in result.verifiedActionResults) { append("Подтверждённый результат: $verified",false); logEvent("INFO","Подтверждённое действие завершено") }
             if(result.verifiedActionResults.isNotEmpty()) refreshVerifiedReceipts()
             if(result.receiptPersistenceFailed) append("Действие выполнено, но постоянный журнал не сохранился. Проверьте результат перед повтором.", false)
@@ -809,7 +812,8 @@ class MainActivity : ComponentActivity() {
         if(!cancel.compareAndSet(false,true)) return
         pauseFlag.set(false)
         state = state.copy(activeTaskTitle="Остановка…")
-        if(activeUsesRuntime) stopTask = uiScope.launch(Dispatchers.IO) { embedded?.let { active -> runCatching { active.stopGeneration() } }; omni?.let { active -> runCatching { active.stop() } } }
+        val loop=activeLoop
+        if(activeUsesRuntime) stopTask = uiScope.launch(Dispatchers.IO) { loop?.cancelTransport(); embedded?.let { active -> runCatching { active.stopGeneration() } }; omni?.let { active -> runCatching { active.stop() } } }
     }
     private fun removeModel() {
         if(state.busy || state.downloadingModel || state.embeddedLoading || state.benchmarking || state.testingApi || state.confirmation!=null) return
@@ -927,9 +931,10 @@ class MainActivity : ComponentActivity() {
         val oldOmni=detachOmni(); val old=detachGenieX()
         stopped?.set(true); downloadStop.set(true);hardwareProbeCancel.set(true)
         val activeProbe=hardwareProbeRuntime.get()
+        val loop=activeLoop
         pending?.let { it.loop.reject(it.token) }; githubPending?.let { githubMutations.rejectPreview(it.token) }
         uiScope.cancel()
-        Thread { runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
+        Thread { runCatching{loop?.cancelTransport()}; runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
         super.onDestroy()
     }
 }

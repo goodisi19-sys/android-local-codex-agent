@@ -20,6 +20,8 @@ class BoundedAgentLoop(
     private val receiptSink: ((VerifiedActionReceipt) -> Unit)? = null,
     private val terminal: SafeTerminal? = null
 ) {
+    /** Call outside the synchronized run/confirm monitor to abort a localhost read. */
+    fun cancelTransport() { (client as? LocalChatClient)?.cancel() }
     private val scopedGate = ScopedConfirmationGate()
     private data class PendingContinuation(val token: String, val conversation: List<ChatMessage>, val remainingSteps: Int, val expiresAt: Long, val revoked: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false))
     private val continuationLock = Any()

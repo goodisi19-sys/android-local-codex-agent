@@ -1,0 +1,99 @@
+name: Pinned real CPU model quality and memory comparison
+on:
+  workflow_dispatch:
+    inputs:
+      extra_context:
+        description: Run optional 4096 context after identical 2048 suite
+        type: boolean
+        default: true
+  push:
+    branches: ['dev/host-model-comparison/**']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - profile: qwen4b
+            repo: unsloth/Qwen3-4B-Instruct-2507-GGUF
+            rev: a06e946bb6b655725eafa393f4a9745d460374c9
+            filename: Qwen3-4B-Instruct-2507-Q3_K_S.gguf
+            bytes: 1886997600
+            sha: 0ce20058cc0ed6b6c9213bb383589327e458c12ffce0842fc96867042d669c75
+            alias: qwen3-4b-instruct-2507-q3_k_s
+            cap: 4G
+          - profile: qwen35_9b
+            repo: unsloth/Qwen3.5-9B-GGUF
+            rev: 3885219b6810b007914f3a7950a8d1b469d598a5
+            filename: Qwen3.5-9B-Q4_K_M.gguf
+            bytes: 5680522464
+            sha: 03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8
+            alias: qwen3.5-9b-q4_k_m
+            cap: 8G
+    env:
+      MODEL_REPO: ${{ matrix.repo }}
+      MODEL_REV: ${{ matrix.rev }}
+      MODEL_NAME: ${{ matrix.filename }}
+      MODEL_BYTES: ${{ matrix.bytes }}
+      MODEL_SHA: ${{ matrix.sha }}
+      MODEL_ALIAS: ${{ matrix.alias }}
+      MODEL_CAP: ${{ matrix.cap }}
+      EXTRA_CONTEXT: ${{ inputs.extra_context || github.event_name == 'push' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify exact CPU server and model
+        run: |
+          set -euxo pipefail
+          evidence="$RUNNER_TEMP/real-model-compare"
+          mkdir -p "$evidence"
+          lscpu > "$evidence/host-cpu.txt"
+          free -b > "$evidence/host-memory-before.txt"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 180 'https://github.com/ggml-org/llama.cpp/releases/download/b11147/llama-b11147-bin-ubuntu-x64.tar.gz' -o "$RUNNER_TEMP/llama-cpu.tar.gz"
+          echo "e595f4cf393b3c9846a19bea6cf4bc24ae97982aecd7042de92de99c0ed320bd  $RUNNER_TEMP/llama-cpu.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/llama-cpu.tar.gz" -C "$RUNNER_TEMP"
+          LD_LIBRARY_PATH="$RUNNER_TEMP/llama-b11147" "$RUNNER_TEMP/llama-b11147/llama-server" --version 2>&1 | tee "$evidence/backend.txt"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 1200 "https://huggingface.co/$MODEL_REPO/resolve/$MODEL_REV/$MODEL_NAME" -o "$RUNNER_TEMP/agent-model.gguf"
+          test "$(stat -c %s "$RUNNER_TEMP/agent-model.gguf")" = "$MODEL_BYTES"
+          echo "$MODEL_SHA  $RUNNER_TEMP/agent-model.gguf" | sha256sum -c
+          printf '%s\n' "$MODEL_REPO@$MODEL_REV/$MODEL_NAME" "$MODEL_SHA" "bytes=$MODEL_BYTES" "model_id=$MODEL_ALIAS" "memory_cap=$MODEL_CAP" > "$evidence/model.txt"
+      - name: Compare one real model in 4 or 8 GiB cgroup
+        run: |
+          set -euxo pipefail
+          evidence="$RUNNER_TEMP/real-model-compare"
+          contexts=(2048)
+          if [ "$EXTRA_CONTEXT" = true ]; then contexts+=(4096); fi
+          for context in "${contexts[@]}"; do
+            unit="localcodex-compare-$context"
+            stop() { sudo systemctl stop "$unit" || true; }
+            trap stop EXIT
+            sudo systemd-run --unit="$unit" --uid="$USER" --property=MemoryAccounting=yes --property=MemoryMax="$MODEL_CAP" --property=MemorySwapMax=0 --property=StandardOutput=append:"$evidence/server-$context.log" --property=StandardError=inherit --setenv=LD_LIBRARY_PATH="$RUNNER_TEMP/llama-b11147" --working-directory="$RUNNER_TEMP" "$RUNNER_TEMP/llama-b11147/llama-server" -m "$RUNNER_TEMP/agent-model.gguf" --host 127.0.0.1 --port 18080 --alias "$MODEL_ALIAS" --ctx-size "$context" --parallel 1 --threads 4 --n-gpu-layers 0 --temp 0 --reasoning off --jinja
+            timeout 120 bash -c 'until curl --fail --silent http://127.0.0.1:18080/health >/dev/null; do sleep 2; done'
+            systemctl show "$unit" -p MemoryMax -p MemorySwapMax -p MemoryCurrent -p MemoryPeak | tee "$evidence/memory-$context-start.txt"
+            python3 experiments/model-comparison/eval_real_models.py --model "$MODEL_ALIAS" --context "$context" --out "$evidence/quality-$context.json"
+            systemctl show "$unit" -p MemoryMax -p MemorySwapMax -p MemoryCurrent -p MemoryPeak -p Result | tee "$evidence/memory-$context-end.txt"
+            pid="$(systemctl show "$unit" -p MainPID --value)"
+            test "$pid" -gt 0
+            grep -E '^Vm(HWM|RSS|Peak):' "/proc/$pid/status" > "$evidence/process-$context-memory.txt"
+            stop
+            trap - EXIT
+          done
+      - name: Clean model and capture failed-server diagnostics
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/real-model-compare"
+          for context in 2048 4096; do
+            systemctl show "localcodex-compare-$context" -p Result -p MemoryPeak -p ExecMainStatus > "$RUNNER_TEMP/real-model-compare/service-$context.txt" || true
+            sudo systemctl stop "localcodex-compare-$context" || true
+          done
+          rm -f "$RUNNER_TEMP/agent-model.gguf" "$RUNNER_TEMP/llama-cpu.tar.gz"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: real-cpu-comparison-${{ matrix.profile }}
+          path: ${{ runner.temp }}/real-model-compare/
+          retention-days: 7

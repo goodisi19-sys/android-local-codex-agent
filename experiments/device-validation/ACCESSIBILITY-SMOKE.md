@@ -15,3 +15,7 @@ Sources (Android/AOSP):
 * https://android.googlesource.com/platform/packages/apps/Launcher3/+/0b15d98271 (ADB syntax for nav overlay)
 
 No emulator available in the local development environment (no Android SDK/KVM). The workflow/test source is prepared, not executed or claimed passing. A host emulator run is evidence of Android SystemUI callback and fixture action, not physical phone accessibility compatibility.
+
+## Setup failure and correction
+
+Run 52327919612 did not reach any click test: the service never bound. The log shows process 4268 started for the service at 15:43:39.805, then Android force-stopped the package at 15:43:41.633 specifically for "start instr", force-stopping its service at 15:43:41.668. Instrumentation process 4315 began afterward; UiAutomation registered with flags=0x1 at 15:43:44.001 (no suppression). The final accessibility dump still listed the component in enabled/binding, but its bound-service list was empty. Therefore this is a harness lifecycle defect, not evidence of a click-policy or service callback defect. Move the service setup into the running test after UiAutomation and the target Activity start. Toggle service off and wait for stale binding to clear before enabling again on the isolated AVD; assert both the onServiceConnected flag and actual bound-service dump entry, then wait independently for actual button availability and visible SystemUI node. No production service or authorization changes. Re-run the exact workflow; no tests claimed passing yet.

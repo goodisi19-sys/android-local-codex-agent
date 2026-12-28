@@ -5,7 +5,6 @@ import android.app.UiAutomation
 import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.platform.app.InstrumentationRegistry
 import io.localcodex.agent.accessibility.VisibleScreenPreview
 import io.localcodex.agent.accessibility.VisibleScreenPreviewService as Service
@@ -23,6 +22,7 @@ class AccessibilityActionTest {
     private val instrumentation=InstrumentationRegistry.getInstrumentation()
     private val fixture="io.localcodex.agent.smoke.test"
     private val component="$fixture/io.localcodex.agent.fixture.AccessibilityFixtureActivity"
+    private val serviceComponent="io.localcodex.agent.smoke/io.localcodex.agent.accessibility.VisibleScreenPreviewService"
     private lateinit var automation:UiAutomation
 
     @Before fun init(){
@@ -33,11 +33,44 @@ class AccessibilityActionTest {
         automation.serviceInfo=automation.serviceInfo.apply {
             flags=flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
         }
-        await("service + system accessibility button available",15_000){Service.connected && Service.buttonAvailable}
+        check(shell("getprop ro.kernel.qemu").trim()=="1")
+        check(shell("getprop ro.product.cpu.abi").trim()=="x86_64")
+        // Starting instrumentation force-stops the target package and killed the
+        // earlier bound service in the first CI run. Enable it from the test
+        // process only after UiAutomation is attached without suppression.
+        bringAgent()
+        if(!Service.connected || !Service.buttonAvailable) configureService()
+        await("service onServiceConnected",20_000){Service.connected}
+        val dump=shell("dumpsys accessibility")
+        val bound=dump.substringAfter("Bound services:{","").substringBefore("Enabled services:")
+        assertTrue("Service not bound:\n$dump",bound.contains("VisibleScreenPreviewService"))
+        await("system accessibility button available",20_000){Service.buttonAvailable}
         bringFixture("reset")
+        await("real SystemUI button visible",15_000){a11yBounds()!=null}
     }
 
     @After fun cleanup(){ Service.clearSelection() }
+
+    private fun configureService(){
+        // Isolated AVD only; package, instrumentation arg and qemu checked above.
+        // Force a real OFF -> ON transition to clear stale Android binding state.
+        shell("settings delete secure enabled_accessibility_services")
+        shell("settings put secure accessibility_enabled 0")
+        await("previous accessibility binding cleared",15_000) {
+            val state=shell("dumpsys accessibility")
+            val enabled=state.substringAfter("Enabled services:{","").substringBefore("Binding services:")
+            val binding=state.substringAfter("Binding services:{","").substringBefore("Crashed services:")
+            !enabled.contains("VisibleScreenPreviewService") && !binding.contains("VisibleScreenPreviewService") && !Service.connected
+        }
+        shell("settings put secure accessibility_button_mode 0")
+        shell("settings put secure accessibility_button_targets $serviceComponent")
+        shell("settings put secure accessibility_button_target_component $serviceComponent")
+        shell("settings put secure enabled_accessibility_services $serviceComponent")
+        shell("settings put secure accessibility_enabled 1")
+        assertEquals(serviceComponent,shell("settings get secure enabled_accessibility_services").trim())
+        assertEquals(serviceComponent,shell("settings get secure accessibility_button_targets").trim())
+        android.util.Log.i("A11yFixture","Enabled service after instrumentation + UiAutomation setup")
+    }
 
     private fun shell(cmd:String):String =
         ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(cmd)).bufferedReader().use { it.readText() }

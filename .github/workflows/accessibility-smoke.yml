@@ -68,13 +68,9 @@ jobs:
           test "$(adb shell getprop ro.product.cpu.abi | tr -d '\r')" = x86_64
           adb shell pm path io.localcodex.agent.smoke
           adb shell pm path io.localcodex.agent.smoke.test
-          svc='io.localcodex.agent.smoke/io.localcodex.agent.accessibility.VisibleScreenPreviewService'
+          # Leave service disabled until AFTER Instrumentation starts; Android
+          # force-stops the target package as it starts instrumentation.
           adb shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton
-          adb shell settings put secure accessibility_button_mode 0
-          adb shell settings put secure enabled_accessibility_services "$svc"
-          adb shell settings put secure accessibility_button_targets "$svc"
-          adb shell settings put secure accessibility_button_target_component "$svc"
-          adb shell settings put secure accessibility_enabled 1
           adb shell dumpsys accessibility > "$RUNNER_TEMP/smoke/accessibility-before.txt"
           adb shell am instrument -w -r -e accessibilitySmoke true -e class io.localcodex.agent.AccessibilityActionTest io.localcodex.agent.smoke.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/smoke/instrumentation.txt"
           grep -Eq '^OK \(4 tests\)' "$RUNNER_TEMP/smoke/instrumentation.txt"

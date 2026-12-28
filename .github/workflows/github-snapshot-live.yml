@@ -1,0 +1,37 @@
+name: Opt-in GitHub snapshot live
+on:
+  push:
+    branches: ['dev/github-snapshot-ci/**']
+permissions: {}
+jobs:
+  snapshot-read:
+    if: github.repository == 'goodisi19-sys/android-local-codex-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+          cache-disabled: true
+      - name: Compile checked-in Kotlin sources and reject-forbidden-transport test without token
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/snapshot-client"
+          bash experiments/github-snapshot-live/compile.sh "$out"
+          java -cp "$out:$(cat "$out/runtime-classpath.txt")" io.localcodex.agent.github.LiveGitHubSnapshot selftest
+      - name: Verify actual read-only snapshot import and same-commit update
+        env:
+          LOCAL_CODEX_SNAPSHOT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/snapshot-client"
+          java -cp "$out:$(cat "$out/runtime-classpath.txt")" io.localcodex.agent.github.LiveGitHubSnapshot read

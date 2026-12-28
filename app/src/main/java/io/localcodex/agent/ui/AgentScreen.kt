@@ -145,6 +145,7 @@ data class AgentUiState(
     val routingStatus: String = "Автовыбор использует только установленные профили, прошедшие реальные тесты.",
     val benchmarkSummary: String? = null,
     val githubBusy: Boolean = false,
+    val githubSnapshotActive:Boolean=false,
     val githubAgentEnabled: Boolean = false,
     val githubTokenStored: Boolean = false,
     val githubLogin: String? = null,
@@ -242,6 +243,8 @@ data class AgentScreenActions(
     val onGitHubPrepareCommit: () -> Unit = {},
     val onGitHubPrepareDispatch: () -> Unit = {},
     val onGitHubPrepareDurableDispatch: () -> Unit = {},
+    val onGitHubPrepareSnapshot: (Boolean) -> Unit = {},
+    val onGitHubCancelSnapshot: () -> Unit = {},
     val onGitHubSelectRun: (AgentGitHubRun) -> Unit = {},
     val onGitHubDownloadArtifact: (AgentGitHubArtifact) -> Unit = {},
     val onGitHubJobLog: (AgentGitHubJob) -> Unit = {},
@@ -862,6 +865,11 @@ private fun GitHubManualEditor(state: AgentUiState, actions: AgentScreenActions)
             OutlinedTextField(state.githubBaseBranch, actions.onGitHubBaseBranchChange, Modifier.fillMaxWidth(), label = { Text("Базовая ветка") }, singleLine = true, enabled = enabled)
             OutlinedTextField(state.githubDevBranch, actions.onGitHubDevBranchChange, Modifier.fillMaxWidth(), label = { Text("Ветка разработки") }, singleLine = true, enabled = enabled)
             Button(onClick = actions.onGitHubPrepareBranch, enabled = enabled && state.githubBaseBranch.isNotBlank() && state.githubDevBranch.isNotBlank() && state.githubBaseBranch != state.githubDevBranch) { Text("Подготовить создание ветки") }
+            Text("Локальная копия исходников",style=MaterialTheme.typography.titleSmall)
+            Text("Проверенный текстовый снимок выбранной ветки; не полный git clone. Обновление сохраняет новую копию и сравнивает версии, не заменяя прежние файлы.",style=MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick={actions.onGitHubPrepareSnapshot(false)},enabled=enabled && state.githubDevBranch.isNotBlank() && !state.busy){Text("Импортировать снимок")}
+            OutlinedButton(onClick={actions.onGitHubPrepareSnapshot(true)},enabled=enabled && state.githubDevBranch.isNotBlank() && !state.busy){Text("Обновить предыдущий снимок")}
+            if(state.githubSnapshotActive) OutlinedButton(onClick=actions.onGitHubCancelSnapshot){Text("Остановить импорт")}
             OutlinedTextField(state.githubEditPath, actions.onGitHubEditPathChange, Modifier.fillMaxWidth(), label = { Text("Путь к файлу") }, singleLine = true, enabled = enabled)
             OutlinedButton(onClick = actions.onGitHubLoadEditFile, enabled = enabled && state.githubEditPath.isNotBlank() && state.githubDevBranch.isNotBlank()) { Text("Получить исходный файл") }
             state.githubOldContent?.let {

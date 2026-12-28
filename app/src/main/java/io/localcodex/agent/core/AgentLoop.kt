@@ -386,6 +386,8 @@ class BoundedAgentLoop(
                             "sha256" -> SafeTerminal.Operation.SHA256
                             "lines" -> SafeTerminal.Operation.COUNT_LINES
                             "bytes" -> SafeTerminal.Operation.COUNT_BYTES
+                            "zipinfo" -> SafeTerminal.Operation.ZIP_INFO
+                            "apkinfo" -> SafeTerminal.Operation.APK_INFO
                             else -> error("Unknown diagnostic")
                         }
                         Plan.Diagnostic(op,arg("path"))
@@ -417,7 +419,7 @@ class BoundedAgentLoop(
     private fun systemPrompt(compact:Boolean):String =
         (if(compact) COMPACT_SYSTEM else SYSTEM) +
             (if(scopedTools!=null) (if(compact) COMPACT_REPO else REPO_SYSTEM) else "") +
-            (if(terminal!=null) " Also workspace.diagnostic {path,operation} where operation is sha256, lines or bytes. Read only; no shell or arbitrary command." else "")
+            (if(terminal!=null) " Also workspace.diagnostic {path,operation} where operation is sha256, lines, bytes, zipinfo or apkinfo (metadata only, not signature verification). Read only; no shell or arbitrary command." else "")
 
     private companion object {
         val continuationExpiry = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable -> Thread(runnable, "agent-continuation-expiry").apply { isDaemon = true } }

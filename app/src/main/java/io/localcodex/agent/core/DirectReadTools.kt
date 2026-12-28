@@ -6,7 +6,7 @@ package io.localcodex.agent.core
  * must go through the normal model loop so this path never guesses user intent.
  */
 object DirectReadTools {
-    enum class Operation { LIST_WORKSPACE, READ_FILE, SHA256, COUNT_LINES, COUNT_BYTES }
+    enum class Operation { LIST_WORKSPACE, READ_FILE, SHA256, COUNT_LINES, COUNT_BYTES, ZIP_INFO, APK_INFO }
     data class Request internal constructor(val operation: Operation, val path: String = "")
     data class Result(val operation: Operation, val text: String, val success: Boolean = true)
 
@@ -20,6 +20,8 @@ object DirectReadTools {
             "sha256sum","вычисли sha-256 файла" -> Operation.SHA256
             "wc -l","посчитай строки в файле" -> Operation.COUNT_LINES
             "wc -c","посчитай байты в файле" -> Operation.COUNT_BYTES
+            "zipinfo","проверь архив" -> Operation.ZIP_INFO
+            "apkinfo","проверь apk" -> Operation.APK_INFO
             else -> return null
         } else if(match!=null) Operation.READ_FILE else return null
         val path = command?.groupValues?.get(2) ?: match!!.groupValues[1]
@@ -38,6 +40,8 @@ object DirectReadTools {
                 Operation.SHA256 -> SafeTerminal.Operation.SHA256
                 Operation.COUNT_LINES -> SafeTerminal.Operation.COUNT_LINES
                 Operation.COUNT_BYTES -> SafeTerminal.Operation.COUNT_BYTES
+                Operation.ZIP_INFO -> SafeTerminal.Operation.ZIP_INFO
+                Operation.APK_INFO -> SafeTerminal.Operation.APK_INFO
                 else -> null
             }
             if(diagnostic!=null){
@@ -80,6 +84,6 @@ object DirectReadTools {
         "show files in workspace",
         "list workspace files"
     )
-    private val TERMINAL_PATTERN = Regex("(sha256sum|wc -l|wc -c|вычисли sha-256 файла|посчитай строки в файле|посчитай байты в файле) ([a-z0-9][a-z0-9._/-]{0,255})", RegexOption.IGNORE_CASE)
+    private val TERMINAL_PATTERN = Regex("(sha256sum|wc -l|wc -c|zipinfo|apkinfo|проверь архив|проверь apk|вычисли sha-256 файла|посчитай строки в файле|посчитай байты в файле) ([a-z0-9][a-z0-9._/-]{0,255})", RegexOption.IGNORE_CASE)
     private val READ_PATTERN = Regex("(?:прочитай файл|прочитать файл|прочитай|прочитать|read file|read) ([a-z0-9][a-z0-9._/-]{0,255})", RegexOption.IGNORE_CASE)
 }

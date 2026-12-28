@@ -63,6 +63,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var buildCoordinator: BuildCoordinator
     private var githubPending: GitHubMutationPreview? = null
     private var githubBuildPending: BuildIntent? = null
+    private lateinit var snapshotImporter: SnapshotImporter
+    private var snapshotPending: SnapshotPreview? = null
+    private var snapshotCancel=AtomicBoolean(false)
+    private fun snapshotKey(repo:RepoRef,branch:String)="${repo.owner}/${repo.name}@$branch"
     private fun buildDispatcher()=DurableBuildDispatcher(buildCoordinator,githubMutations)
     @Volatile private var embedded: EmbeddedGenieX? = null
     @Volatile private var omni: OmniWorkerClient? = null
@@ -149,6 +153,7 @@ class MainActivity : ComponentActivity() {
         routeStore=MeasuredRouteStore(applicationContext)
         githubTokens = AndroidKeystoreTokenStore(applicationContext)
         githubMutations = GitHubClient(githubTokens)
+        snapshotImporter=SnapshotImporter(githubMutations,workspaceDir)
         buildCoordinator=BuildCoordinator(FileBuildCoordinatorStore(File(noBackupFilesDir,"build-intent-v1.bin")))
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         state = state.copy(autoRouting=prefs.getBoolean("autoRouting",true), modelOptions=ModelCatalog.models.map { m -> AgentModelOption(m.id,m.label,"${m.compatibility} · ${m.license}",m.totalBytes,m.canLoad,m.assets.joinToString("\n"){ it.source },if(m.canLoad)null else m.reason) }, embeddedModelId=prefs.getString("embeddedModel",ModelCatalog.qwen4b.id) ?: ModelCatalog.qwen4b.id, embeddedBackend=prefs.getString("embeddedBackend","CPU") ?: "CPU", deviceDetails = deviceInfo(), githubTokenStored = runCatching { githubTokens.token()!=null }.getOrDefault(false), endpoint = prefs.getString("endpoint", "http://127.0.0.1:8080") ?: "", modelId = prefs.getString("model", "") ?: "", darkTheme = prefs.getBoolean("dark", true))
@@ -246,6 +251,8 @@ class MainActivity : ComponentActivity() {
                     onGitHubPrepareCommit = { prepareGithubCommit() },
                     onGitHubPrepareDispatch = { prepareGithubDispatch() },
                     onGitHubPrepareDurableDispatch = { prepareDurableDispatch() },
+                    onGitHubPrepareSnapshot = { update -> prepareSnapshot(update) },
+                    onGitHubCancelSnapshot = { snapshotCancel.set(true); state=state.copy(githubWriteStatus="Остановка импорта…") },
                     onGitHubSelectRun = { row -> githubArtifacts(row.id) },
                     onGitHubDownloadArtifact = { row -> downloadGithubArtifact(row.id) },
                     onGitHubJobLog = { row -> githubJobLog(row.id) },
@@ -353,12 +360,66 @@ class MainActivity : ComponentActivity() {
             githubMutations.prepareDispatch(repo,workflow,branch)
         }
     }
+    private fun prepareSnapshot(update:Boolean) {
+        val repo=selectedRepo() ?: return
+        val branch=state.githubDevBranch.trim()
+        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null ||
+            githubBuildPending!=null || snapshotPending!=null || importInFlight || exportSource!=null || branch.isBlank()) return
+        val prefs=getSharedPreferences("snapshot-references",MODE_PRIVATE)
+        val baseline=if(update)prefs.getString(snapshotKey(repo,branch),null) else null
+        if(update && baseline==null){
+            state=state.copy(githubWriteStatus="Для этой ветки ещё нет предыдущего импортированного снимка.")
+            return
+        }
+        val cancel=AtomicBoolean(false)
+        snapshotCancel=cancel
+        state=state.copy(githubBusy=true,githubSnapshotActive=true,githubWriteStatus="Проверка дерева репозитория и размера снимка…")
+        uiScope.launch {
+            val value=withContext(Dispatchers.IO){runCatching{snapshotImporter.prepare(repo,branch,baseline){cancel.get() || destroying.get()}}.getOrNull()}
+            state=state.copy(githubBusy=false,githubSnapshotActive=false)
+            if(value==null || cancel.get() || selectedRepo()!=repo || state.githubDevBranch.trim()!=branch){
+                value?.let{snapshotImporter.reject(it.token)}
+                state=state.copy(githubWriteStatus=if(cancel.get()) "Импорт отменён." else "Не удалось подготовить безопасный снимок. Проверьте ветку, права и ограничения размера.")
+                return@launch
+            }
+            snapshotPending=value
+            val comparison=value.comparison?.let{"\nПредварительное сравнение: +${it.added}, изменено ${it.changed}, отсутствует ${it.removed}, без изменений ${it.unchanged}"} ?: ""
+            showConfirmation(AgentConfirmation(value.token,"Подтверждение локального снимка",
+                "Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nSHA: ${value.headSha}\nЦелевая папка: ${value.relativeDirectory}\nФайлов до проверки содержимого: ${value.plannedFiles}; байт: ${value.plannedBytes}\nПропущено: пути ${value.omittedPaths}, типы ${value.omittedModes}, размер ${value.omittedSizes}$comparison\nКопируются только безопасные текстовые файлы, без истории Git и бинарных ресурсов; прежние снимки и файлы не изменяются."))
+        }
+    }
+    private fun rejectSnapshotPreview() {
+        snapshotPending?.let{snapshotImporter.reject(it.token)}
+        snapshotPending=null
+    }
+    private fun confirmSnapshot(preview:SnapshotPreview) {
+        snapshotPending=null
+        val cancel=AtomicBoolean(false)
+        snapshotCancel=cancel
+        state=state.copy(confirmation=null,githubBusy=true,githubSnapshotActive=true,githubWriteStatus="Импорт подтверждённого снимка…")
+        checkpoint(TaskPhase.RUNNING)
+        uiScope.launch {
+            val receipt=withContext(Dispatchers.IO){runCatching{snapshotImporter.confirm(preview.token){cancel.get() || destroying.get()}}.getOrNull()}
+            if(receipt!=null){
+                // If cancellation arrives after atomic publication, report the verified completed result, not a misleading cancellation.
+                getSharedPreferences("snapshot-references",MODE_PRIVATE).edit().putString(snapshotKey(receipt.repo,receipt.branch),receipt.relativeDirectory).apply()
+                val comparison=receipt.comparison?.let{"\nСравнение: +${it.added}, изменено ${it.changed}, отсутствует ${it.removed}, без изменений ${it.unchanged}"} ?: ""
+                state=state.copy(githubBusy=false,githubSnapshotActive=false,githubWriteStatus=
+                    "Снимок сохранён: ${receipt.relativeDirectory}\nSHA: ${receipt.headSha}\nФайлов: ${receipt.files}, байт: ${receipt.bytes}; содержимое пропущено: ${receipt.omittedContent}$comparison")
+                checkpoint(TaskPhase.COMPLETED)
+                refreshWorkspace()
+            }else{
+                state=state.copy(githubBusy=false,githubSnapshotActive=false,githubWriteStatus=if(cancel.get())"Импорт отменён; неполный снимок не опубликован." else "Не удалось завершить снимок; неполная копия не опубликована.")
+                checkpoint(TaskPhase.INTERRUPTED)
+            }
+        }
+    }
     private fun prepareDurableDispatch() {
         val repo=selectedRepo() ?: return
         val branch=state.githubDevBranch.trim()
         val workflow=state.githubWorkflow.trim()
         if(state.githubDispatchRef.trim().ifBlank{branch}!=branch){state=state.copy(githubWriteStatus="Выберите точно ту же рабочую ветку.");return}
-        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null || githubBuildPending!=null || importInFlight || exportSource!=null) return
+        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null || githubBuildPending!=null || snapshotPending!=null || importInFlight || exportSource!=null) return
         state=state.copy(githubBusy=true,githubWriteStatus="Проверка точного workflow и SHA…")
         uiScope.launch {
             val intent=withContext(Dispatchers.IO){runCatching{buildDispatcher().prepare(repo,workflow,branch)}.getOrNull()}
@@ -395,7 +456,7 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun prepareGithub(block: () -> GitHubMutationPreview) {
-        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null || githubBuildPending!=null || exportSource!=null || importInFlight) return
+        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null || githubBuildPending!=null || snapshotPending!=null || exportSource!=null || importInFlight) return
         state=state.copy(githubBusy=true,githubWriteStatus="Получение точных данных для подтверждения…")
         uiScope.launch {
             val p=withContext(Dispatchers.IO) { runCatching { block() }.getOrNull() }
@@ -721,7 +782,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun checkpoint(phase: TaskPhase) { uiScope.launch(sessionIO) { runCatching { sessions.checkpoint(phase) } } }
     private fun send(text: String) {
-        if (state.busy || state.githubBusy || state.testingApi || state.benchmarking || state.omniProbing || state.embeddedLoading || state.confirmation != null || pending!=null || githubPending!=null || githubBuildPending!=null || exportSource!=null || importInFlight || clearingChat || text.isBlank()) return
+        if (state.busy || state.githubBusy || state.testingApi || state.benchmarking || state.omniProbing || state.embeddedLoading || state.confirmation != null || pending!=null || githubPending!=null || githubBuildPending!=null || snapshotPending!=null || exportSource!=null || importInFlight || clearingChat || text.isBlank()) return
         val history=state.messages.takeLast(12).map {
             val value=if(!it.fromUser && it.text.startsWith(DIRECT_RESULT_PREFIX)) "Локальный инструмент чтения завершён; данные не добавлены в историю модели." else it.text
             ChatMessage(if(it.fromUser) "user" else "assistant",value)
@@ -835,7 +896,7 @@ class MainActivity : ComponentActivity() {
     // A queued click from an older dialog cannot approve/reject a newer pending operation.
     // The opaque request token is not displayed, persisted, or included in model messages.
     private fun matchesConfirmation(id: String): Boolean =
-        matchesConfirmationIdentity(id,state.confirmation?.id,pending?.token,githubPending?.token ?: githubBuildPending?.taskId?.toString())
+        matchesConfirmationIdentity(id,state.confirmation?.id,pending?.token,githubPending?.token ?: githubBuildPending?.taskId?.toString() ?: snapshotPending?.token)
 
     private fun showConfirmation(confirmation: AgentConfirmation) {
         confirmationExpiryJob?.cancel()
@@ -853,13 +914,15 @@ class MainActivity : ComponentActivity() {
         val expiredTask = pending?.takeIf { it.token == id }
         val expiredGithub = githubPending?.takeIf { it.token == id }
         val expiredBuild=githubBuildPending?.takeIf{it.taskId.toString()==id}
+        val expiredSnapshot=snapshotPending?.takeIf{it.token==id}
         if(expiredBuild!=null)cancelDurablePreview()
+        if(expiredSnapshot!=null)rejectSnapshotPreview()
         expiredTask?.let { it.loop.reject(it.token); pending = null }
         expiredGithub?.let { githubMutations.rejectPreview(it.token); githubPending = null }
         state = state.copy(
             confirmation = null,
             tasks = state.tasks.map { if (it.id == expiredTask?.taskId) it.copy(state = "Истекло") else it },
-            githubWriteStatus = if (expiredGithub != null || expiredBuild!=null) "Срок подтверждения истёк. Подготовьте действие заново." else state.githubWriteStatus
+            githubWriteStatus = if (expiredGithub != null || expiredBuild!=null || expiredSnapshot!=null) "Срок подтверждения истёк. Подготовьте действие заново." else state.githubWriteStatus
         )
         checkpoint(TaskPhase.INTERRUPTED)
         append("Срок подтверждения истёк. Действие не выполнено; подготовьте его заново.", false)
@@ -873,6 +936,7 @@ class MainActivity : ComponentActivity() {
         rejected?.let { it.loop.reject(it.token) }
         githubPending?.let { githubMutations.rejectPreview(it.token) }
         cancelDurablePreview()
+        rejectSnapshotPreview()
         pending = null
         githubPending = null
         state = state.copy(confirmation = null, tasks = state.tasks.map {
@@ -886,11 +950,12 @@ class MainActivity : ComponentActivity() {
         if (!matchesConfirmation(id)) return
         confirmationExpiryJob?.cancel()
         confirmationExpiryJob = null
-        if(listOf(pending!=null,githubPending!=null,githubBuildPending!=null).count{it}>1) {
+        if(listOf(pending!=null,githubPending!=null,githubBuildPending!=null,snapshotPending!=null).count{it}>1) {
             pending?.let{it.loop.reject(it.token)}; githubPending?.let{githubMutations.rejectPreview(it.token)}
-            pending=null;githubPending=null;cancelDurablePreview();state=state.copy(confirmation=null)
+            pending=null;githubPending=null;cancelDurablePreview();rejectSnapshotPreview();state=state.copy(confirmation=null)
             append("Конфликт подтверждений. Оба действия отменены.",false);return
         }
+        snapshotPending?.takeIf{it.token==id}?.let{confirmSnapshot(it);return}
         githubBuildPending?.takeIf{it.taskId.toString()==id}?.let{confirmDurableDispatch(it);return}
         githubPending?.takeIf { it.token == id }?.let { confirmGithub(it); return }
         val p = pending?.takeIf { it.token == id } ?: return
@@ -1022,14 +1087,16 @@ class MainActivity : ComponentActivity() {
         VisibleScreenPreviewService.clearSelection()
         destroying.set(true)
         val oldOmni=detachOmni(); val old=detachGenieX()
-        stopped?.set(true); downloadStop.set(true);hardwareProbeCancel.set(true)
+        stopped?.set(true); downloadStop.set(true);hardwareProbeCancel.set(true);snapshotCancel.set(true)
         val activeProbe=hardwareProbeRuntime.get()
         val loop=activeLoop
         val unclaimedBuild=githubBuildPending
+        val unclaimedSnapshot=snapshotPending
         githubBuildPending=null
+        snapshotPending=null
         pending?.let { it.loop.reject(it.token) }; githubPending?.let { githubMutations.rejectPreview(it.token) }
         uiScope.cancel()
-        Thread { runCatching{unclaimedBuild?.let{buildDispatcher().cancel(it)}};runCatching{loop?.cancelTransport()}; runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
+        Thread { runCatching{unclaimedSnapshot?.let{snapshotImporter.reject(it.token)}};runCatching{unclaimedBuild?.let{buildDispatcher().cancel(it)}};runCatching{loop?.cancelTransport()}; runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
         super.onDestroy()
     }
 }

@@ -18,7 +18,7 @@ class SafeTerminal(
     private val timeoutMs: Long = DEFAULT_TIMEOUT_MS,
     private val maxFileBytes: Long = DEFAULT_MAX_FILE_BYTES
 ) {
-    enum class Operation { SHA256, COUNT_LINES, COUNT_BYTES }
+    enum class Operation { SHA256, COUNT_LINES, COUNT_BYTES, ZIP_INFO, APK_INFO }
     data class Request(val operation: Operation, val relativePath: String)
     data class Result(val ok: Boolean, val output: String, val exitCode: Int? = null, val error: Error? = null)
     enum class Error { INVALID_PATH, UNSAFE_FILE, TOO_LARGE, CANCELLED, TIMEOUT, PROCESS_FAILED, INVALID_OUTPUT }
@@ -30,6 +30,7 @@ class SafeTerminal(
     data class ProcessResult(val exitCode: Int, val stdout: String, val timedOut: Boolean = false, val cancelled: Boolean = false)
 
     private val root = workspace.canonicalFile
+    private val archive by lazy { SafeArchiveInspector(root) }
 
     init {
         require(root.isDirectory && root.exists()) { "Workspace must be an existing app-private directory" }
@@ -39,6 +40,18 @@ class SafeTerminal(
     /** Result text never contains a path or process stderr. Only a digest or a count is returned. */
     fun execute(request: Request, cancelled: () -> Boolean = { false }): Result {
         if (cancelled() || Thread.currentThread().isInterrupted) return failure(Error.CANCELLED)
+        if(request.operation in setOf(Operation.ZIP_INFO,Operation.APK_INFO)){
+            val kind=if(request.operation==Operation.APK_INFO) SafeArchiveInspector.Kind.APK else SafeArchiveInspector.Kind.ZIP
+            val inspected=archive.inspect(SafeArchiveInspector.Request(request.relativePath,kind,digest=true),cancelled)
+            return Result(inspected.ok,inspected.output,error=when(inspected.error){
+                null->null
+                SafeArchiveInspector.Error.CANCELLED->Error.CANCELLED
+                SafeArchiveInspector.Error.TIMEOUT->Error.TIMEOUT
+                SafeArchiveInspector.Error.TOO_LARGE->Error.TOO_LARGE
+                SafeArchiveInspector.Error.INVALID_PATH->Error.INVALID_PATH
+                else->Error.UNSAFE_FILE
+            })
+        }
         val target = try { resolve(request.relativePath) } catch (_: Exception) { return failure(Error.INVALID_PATH) }
         val attrs = try {
             Files.readAttributes(target.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
@@ -70,6 +83,7 @@ class SafeTerminal(
             Operation.SHA256 -> listOf(TOYBOX, "sha256sum")
             Operation.COUNT_LINES -> listOf(TOYBOX, "wc", "-l")
             Operation.COUNT_BYTES -> listOf(TOYBOX, "wc", "-c")
+            Operation.ZIP_INFO,Operation.APK_INFO -> error("Archive operation must not invoke Toybox")
         }
         val proc = try { runner.run(argv, root, input, timeoutMs, cancelled) }
             catch (_: InterruptedException) { Thread.currentThread().interrupt(); return failure(Error.CANCELLED) }
@@ -93,6 +107,7 @@ class SafeTerminal(
                     ?: return failure(Error.INVALID_OUTPUT, proc.exitCode)
                 Result(true, "SHA-256: ${hash.lowercase()}", proc.exitCode)
             }
+            Operation.ZIP_INFO,Operation.APK_INFO -> error("Archive operation must not invoke Toybox")
             Operation.COUNT_LINES, Operation.COUNT_BYTES -> {
                 val count = Regex("^[ \\t]*([0-9]{1,9})[ \\t]*$").matchEntire(line)?.groupValues?.get(1)?.toLongOrNull()
                     ?: return failure(Error.INVALID_OUTPUT, proc.exitCode)

@@ -172,6 +172,47 @@ class GitHubClient(
         return GitHubTreeListing(head, files.toList(), capped || result.optionalBool("truncated") != false)
     }
 
+    /** Strict bounded snapshot manifest from one immutable commit, without fetching excluded blobs. */
+    internal fun snapshotTree(repo:RepoRef,branch:String,limits:SnapshotLimits):SnapshotTree {
+        validateRepo(repo);validateBranch(branch)
+        val head=branchHeadSha(repo,branch).sha
+        val commit=getJson(repoPath(repo,"/git/commits/$head")).asObject()
+        require(commit.requiredString("sha")==head){"Unexpected snapshot commit"}
+        val tree=commit.getValue("tree").asObject().requiredString("sha")
+        require(tree.matches(Regex("[0-9a-f]{40}")))
+        val root=getJson(repoPath(repo,"/git/trees/$tree?recursive=1")).asObject()
+        require(root.requiredString("sha")==tree && root.optionalBool("truncated")==false){"Incomplete or mismatched snapshot tree"}
+        val rows=(root["tree"] as? JsonValue.Arr)?.values ?: error("Invalid tree")
+        require(rows.size<=limits.maxTreeEntries){"Snapshot tree exceeds bound"}
+        val seen=hashSetOf<String>()
+        val regular=mutableListOf<GitHubTreeEntry>()
+        var omittedPaths=0;var omittedModes=0;var omittedSizes=0;var bytes=0L
+        for(row in rows){
+            val e=row.asObject()
+            val path=e.requiredString("path")
+            require(SnapshotPaths.structural(path) && seen.add(path.lowercase(java.util.Locale.ROOT))){"Unsafe or duplicate snapshot path"}
+            val type=e.requiredString("type")
+            val mode=e.requiredString("mode")
+            val blob=e.requiredString("sha")
+            require(blob.matches(Regex("[0-9a-f]{40}"))){"Invalid tree object SHA"}
+            if(type=="tree" && mode=="040000")continue
+            if(type=="blob" && mode=="120000" || type=="commit" && mode=="160000") { omittedModes++; continue }
+            require(type=="blob" && mode in setOf("100644","100755")){"Unsupported tree object mode"}
+            if(!SnapshotPaths.allowed(path)){omittedPaths++;continue}
+            val size=exactCount(e,"size")
+            if(size>limits.maxFileBytes){omittedSizes++;continue}
+            require(regular.size<limits.maxFiles && size<=limits.maxTotalBytes-bytes){"Snapshot file count or byte budget exceeded"}
+            bytes+=size
+            regular+=GitHubTreeEntry(path,blob,size)
+        }
+        // A regular file cannot also be a parent directory.
+        val imported=regular.mapTo(hashSetOf()){it.path.lowercase(java.util.Locale.ROOT)}
+        for(path in imported){var parent=path.substringBeforeLast('/',"");while(parent.isNotEmpty()){
+            require(parent !in imported){"Snapshot path conflict"};parent=parent.substringBeforeLast('/',"")
+        }}
+        return SnapshotTree(head,regular.sortedBy{it.path},omittedPaths,omittedModes,omittedSizes)
+    }
+
     /** Safe issue metadata for one explicitly selected repository. Bodies are never returned. */
     fun issues(repo: RepoRef, page: Int = 1, perPage: Int = 30): List<GitHubIssueSummary> {
         validateRepo(repo); require(page in 1..10000 && perPage in 1..100)

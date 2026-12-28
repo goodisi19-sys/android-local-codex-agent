@@ -159,12 +159,19 @@ class ActivitySmokeTest {
                 // Compose can expose a newly composed lazy item before it is on screen.
                 // Give automatic follow mode time, then perform a normal user scroll if needed.
                 val answerNode=ui.onNodeWithText(answer)
-                val autoVisible=runCatching { ui.waitUntil(5000) { runCatching {answerNode.assertIsDisplayed();true}.getOrDefault(false) };true }.getOrDefault(false)
+                fun awaitVisible(ms:Long) {
+                    var visibleFrames=0
+                    ui.waitUntil(ms) {
+                        if(runCatching { answerNode.assertIsDisplayed();true }.getOrDefault(false)) visibleFrames++ else visibleFrames=0
+                        visibleFrames>=3
+                    }
+                }
+                val autoVisible=runCatching { awaitVisible(5000);true }.getOrDefault(false)
                 if(!autoVisible) {
                     android.util.Log.i("ActivitySmokeTest","Auto follow not observed; scrolling to reply for visibility check")
                     ui.onNodeWithTag("chat_messages").performScrollToNode(hasText(answer))
+                    awaitVisible(10000)
                 }
-                answerNode.assertIsDisplayed()
                 // Clipboard behavior is verified in a separate real UI test without IME/dialog transitions.
                 screenshot(context, "chat-answer")
                 assertEquals(2,calls.get())

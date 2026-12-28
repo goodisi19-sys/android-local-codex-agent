@@ -20,7 +20,57 @@ object LiveGitHubClient {
     private fun env(name:String)=checkNotNull(System.getenv(name))
     private fun sha(s:String)=s.also{require(it.matches(Regex("[0-9a-f]{40}")))}
     private var stage="startup"
-    private fun mark(label:String){stage=label}
+    private var wirePhase="not-entered"
+    private var wireKind="none"
+    private var wireStatus:Int?=null
+    private fun safeReason(t:Throwable):String {
+        val message=t.message.orEmpty()
+        val known=mapOf(
+            "Invalid GitHub token" to "invalid-token-validation",
+            "Wrong branch returned" to "wrong-branch",
+            "Branch is not a commit" to "branch-not-commit",
+            "Invalid GitHub branch SHA" to "invalid-branch-sha",
+            "Invalid workflow run page" to "invalid-workflow-run-page",
+            "Workflow run page exceeds requested bound" to "workflow-page-limit",
+            "Invalid workflow run ID" to "invalid-workflow-run-id",
+            "Invalid workflow run attempt" to "invalid-workflow-attempt",
+            "Invalid tree response" to "invalid-tree-response",
+            "Failed requirement." to "requirement-failed",
+            "Check failed." to "check-failed"
+        )
+        known[message]?.let{return it}
+        // Never echo raw strings, exception class names, URLs, response content or token properties.
+        val code=Regex("^GitHub request failed \\(([1-5][0-9]{2})\\)$").matchEntire(message)?.groupValues?.get(1)
+        if(code!=null)return "github-http-$code"
+        return when(t){
+            is javax.net.ssl.SSLException->"tls-error"
+            is java.net.UnknownHostException->"dns-error"
+            is java.net.SocketTimeoutException->"socket-timeout"
+            is java.net.ConnectException->"connection-error"
+            is java.net.URISyntaxException->"uri-error"
+            is java.net.MalformedURLException->"url-error"
+            is java.io.IOException->"io-error"
+            is IllegalArgumentException->"illegal-argument"
+            is IllegalStateException->"illegal-state"
+            is NoSuchElementException->"missing-expected-element"
+            else->"other"
+        }
+    }
+    private fun wireEndpoint(url:URI):String=when{
+        url.host!="api.github.com"->"artifact-download"
+        url.path==apiScope->"repository"
+        url.path.startsWith("$apiScope/git/ref/heads/")->"branch-ref"
+        url.path.startsWith("$apiScope/git/commits/")->"commit-tree"
+        url.path.startsWith("$apiScope/git/trees/")->"file-tree"
+        url.path.startsWith("$apiScope/contents/")->"contents"
+        url.path.endsWith("/runs")->"workflow-runs"
+        url.path.endsWith("/jobs")->"workflow-jobs"
+        url.path.contains("/artifacts")->"artifact-metadata"
+        url.path== "$apiScope/git/refs"->"create-branch"
+        url.path.startsWith("$apiScope/compare/")->"compare"
+        else->"other-approved-endpoint"
+    }
+    private fun mark(label:String){stage=label;wirePhase="not-entered";wireKind="none";wireStatus=null}
     private fun pass(){println("PASS $stage")}
     private fun eqString(fields:Map<String,JsonValue>,key:String,value:String)=check(fields.getValue(key).asString()==value)
     private fun gitBlob(bytes:ByteArray):String{
@@ -35,7 +85,9 @@ object LiveGitHubClient {
         var branchPosts=0; private set
         var filePuts=0; private set
         override fun execute(request:GitHubRequest):GitHubResponse{
+            wirePhase="guard";wireKind="unparsed";wireStatus=null
             val url=URI(request.url)
+            wireKind=wireEndpoint(url)
             require(url.scheme=="https" && url.rawUserInfo==null && url.port in setOf(-1,443) && url.rawFragment==null)
             require(!request.url.contains(token))
             if(url.host=="api.github.com"){
@@ -65,7 +117,11 @@ object LiveGitHubClient {
                 val host=url.host.lowercase()
                 require(host in setOf("github.com","objects.githubusercontent.com","release-assets.githubusercontent.com") || host.endsWith(".blob.core.windows.net"))
             }
-            return real.execute(request)
+            wirePhase="network"
+            return real.execute(request).also { response ->
+                wirePhase="response"
+                wireStatus=response.status.takeIf{it in 100..599}
+            }
         }
     }
 
@@ -115,9 +171,13 @@ object LiveGitHubClient {
             val transport=SandboxTransport(token,branch,base,path,content,write)
             val client=GitHubClient(GitHubTokenProvider{token},transport)
             if(write){
-                mark("fixed source snapshot and main baseline")
+                mark("read main baseline ref")
                 val mainBefore=client.branchHeadSha(repo,"main").sha
+                pass()
+                mark("read exact source branch ref")
                 check(client.branchHeadSha(repo,source).sha==base)
+                pass()
+                mark("list exact source tree snapshot")
                 val original=client.listFiles(repo,source,500)
                 check(original.headSha==base && !original.truncated && original.files.none{it.path==path})
                 pass()
@@ -160,13 +220,15 @@ object LiveGitHubClient {
                 check(client.branchHeadSha(repo,source).sha==base && client.branchHeadSha(repo,"main").sha==mainBefore)
                 pass()
             }else{
-                mark("read-only actual exact workflow run and jobs")
+                mark("read-only exact workflow run listing")
                 val scope=BuildRunScope(repo,source,base,".github/workflows/github-client-live.yml","push",Instant.EPOCH)
                 // No guess at success: current run is still in progress.
                 val listing=client.exactWorkflowRuns(scope)
                 check(!listing.truncated)
                 val run=listing.runs.single{it.id==runId.toLong()}
                 check(run.attempt==1L && run.headSha==base && run.branch==source)
+                pass()
+                mark("read-only exact run jobs")
                 val jobs=client.workflowJobs(repo,run.id)
                 check(jobs.jobs.isNotEmpty())
                 pass()
@@ -196,9 +258,9 @@ object LiveGitHubClient {
                 pass()
             }
             println("VERIFIED LIVE CLIENT ${if(write)"WRITE" else "READ"}")
-        }catch(_:Throwable){
-            // Deliberately do not print exception, remote response, URL, stack trace or env.
-            System.err.println("FAILED safe stage: $stage")
+        }catch(t:Throwable){
+            // Only fixed stage/phase/endpoint labels, a whitelisted category and numeric HTTP status.
+            System.err.println("FAILED safe stage: $stage; reason=${safeReason(t)}; wire-phase=$wirePhase; endpoint=$wireKind; http=${wireStatus ?: "none"}")
             kotlin.system.exitProcess(1)
         }
     }

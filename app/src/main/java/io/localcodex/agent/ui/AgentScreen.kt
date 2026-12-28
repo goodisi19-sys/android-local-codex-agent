@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -63,6 +64,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -268,6 +271,9 @@ data class AgentScreenActions(
 @Composable
 fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenActions(), modifier: Modifier = Modifier) {
     var menuOpen by remember { mutableStateOf(false) }
+    val chatListState = rememberLazyListState()
+    val chatScope = rememberCoroutineScope()
+    var followLatest by remember { mutableStateOf(true) }
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -295,6 +301,15 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
                     }
                 },
                 actions = {
+                    if (state.page == AgentPage.Chat && !followLatest && chatListState.canScrollForward && state.messages.isNotEmpty()) {
+                        androidx.compose.material3.IconButton(
+                            onClick = {
+                                followLatest = true
+                                chatScope.launch { chatListState.scrollToItem(state.messages.size) }
+                            },
+                            modifier = Modifier.semantics { contentDescription = "Перейти к последнему сообщению" }
+                        ) { Text("↓", style = MaterialTheme.typography.titleLarge) }
+                    }
                     if (state.busy && state.page != AgentPage.Chat) {
                         TextButton(onClick = actions.onPauseResume, enabled = state.pauseAvailable) { Text(if (state.paused) "Продолжить" else "Пауза") }
                         TextButton(onClick = actions.onStop) { Text("Стоп") }
@@ -307,7 +322,7 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
             modifier = Modifier.fillMaxSize().padding(scaffoldPadding).consumeWindowInsets(scaffoldPadding).imePadding(),
         ) {
             when (state.page) {
-                AgentPage.Chat -> ChatPage(state, actions)
+                AgentPage.Chat -> ChatPage(state, actions, chatListState, followLatest) { followLatest = it }
                 AgentPage.Tasks -> TasksPage(state.tasks, actions)
                 AgentPage.TaskDetails -> TaskDetailsPage(state.tasks.firstOrNull { it.id == state.selectedTask?.id }, actions)
                 AgentPage.Models -> ModelsPage(state, actions)
@@ -344,7 +359,21 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
 }
 
 @Composable
-private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenActions) {
+private fun ColumnScope.ChatPage(
+    state: AgentUiState, actions: AgentScreenActions, listState: LazyListState,
+    followLatest: Boolean, onFollowLatestChange: (Boolean) -> Unit
+) {
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val canSend = state.draft.isNotBlank() && !state.busy && !state.embeddedLoading && !state.testingApi && !state.githubBusy && !state.benchmarking && state.confirmation == null
+    val sendDraft = {
+        if (canSend) {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
+            onFollowLatestChange(true)
+            actions.onSend(state.draft)
+        }
+    }
     if (state.busy) {
         Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -356,27 +385,23 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
             }
         }
     }
-    val listState = rememberLazyListState()
-    val scrollScope = rememberCoroutineScope()
-    var followLatest by remember { mutableStateOf(true) }
-    val atEnd by remember { derivedStateOf { !listState.canScrollForward } }
+    val viewportHeight by remember(listState) { derivedStateOf { listState.layoutInfo.viewportSize.height } }
     // Only user scrolling changes follow mode. New replies do not interrupt reading old messages.
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { event ->
-            if(event is DragInteraction.Start) followLatest = false
+            if (event is DragInteraction.Start) onFollowLatestChange(false)
         }
     }
     LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (scrolling, canForward) ->
-            if (!scrolling && !canForward) followLatest = true
+            if (!scrolling && !canForward) onFollowLatestChange(true)
         }
     }
-    LaunchedEffect(state.messages.lastOrNull()?.id, state.messages.lastOrNull()?.text) {
-        if (state.messages.isNotEmpty() && (followLatest || state.messages.last().fromUser)) {
-            // Defer position to the next remeasure, not the previous list layout.
-            // Appends can arrive while the keyboard changes the viewport.
-            listState.requestScrollToItem(state.messages.size) // final small anchor
-            followLatest = true
+    // Re-anchor on every actual message change AND viewport change, including the IME,
+    // busy row and confirmation return; no jump overlay modifies the viewport.
+    LaunchedEffect(state.messages.lastOrNull()?.id, state.messages.lastOrNull()?.text, viewportHeight, state.busy, state.confirmation?.id, followLatest) {
+        if (state.messages.isNotEmpty() && followLatest) {
+            listState.requestScrollToItem(state.messages.size)
         }
     }
     Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -423,14 +448,6 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
         if(state.messages.isNotEmpty()) item(key = "chat-tail") { Spacer(Modifier.height(2.dp)) }
     }
     }
-    if (!atEnd && state.messages.isNotEmpty()) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            TextButton(
-                onClick = { scrollScope.launch { listState.scrollToItem(state.messages.size); followLatest=true } },
-                modifier = Modifier.semantics { contentDescription = "Перейти к последнему сообщению" }
-            ) { Text("К последнему сообщению") }
-        }
-    }
     Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp).testTag("chat_composer"),
@@ -445,7 +462,7 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
             shape = RoundedCornerShape(22.dp),
             maxLines = 4,
             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { if (state.draft.isNotBlank() && !state.busy && !state.embeddedLoading && !state.testingApi && !state.githubBusy && !state.benchmarking && state.confirmation==null) actions.onSend(state.draft) }),
+            keyboardActions = KeyboardActions(onSend = { sendDraft() }),
         )
         androidx.compose.material3.IconButton(
             onClick = actions.onVoiceInput,
@@ -453,8 +470,8 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
             modifier = Modifier.padding(bottom = 5.dp).size(48.dp).semantics { contentDescription = "Голосовой ввод" }
         ) { Text("🎙", style = MaterialTheme.typography.titleLarge) }
         Button(
-            onClick = { if (state.draft.isNotBlank() && !state.busy) actions.onSend(state.draft) },
-            enabled = state.draft.isNotBlank() && !state.busy && !state.embeddedLoading && !state.testingApi && !state.githubBusy && !state.benchmarking && state.confirmation==null,
+            onClick = sendDraft,
+            enabled = canSend,
             modifier = Modifier.padding(bottom = 4.dp).height(52.dp).testTag("chat_send").semantics { contentDescription = "Отправить сообщение" },
             shape = CircleShape,
         ) { Text("➤", style = MaterialTheme.typography.titleMedium) }

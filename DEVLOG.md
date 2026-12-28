@@ -31,3 +31,7 @@ This is an experimental Android agent, not a released or physically validated pr
 - 0.8 CI passed 75 unit tests and Android emulator synthetic write/approval/continuation/copy/receipt relaunch smoke (run 52293338824). User received real chat screenshots. Contrast fix and direct-read extension require fresh verification.
 - Deterministic read/list for exact simple requests and bounded single format repair; no model required for direct read. GitHub issue/PR and branch compare metadata only, fixed scope.
 - A follow-up emulator check timed out waiting for final reply while IME was open. Adjusted keyboard test and follow-latest drag tracking; rerun required, no claim of passing the updated build.
+
+### 0.10 candidate (2026-12-28)
+- 0.9 ARM build passed; repeated UI smoke found clipboard read null after reply, fixed host copy handler and targeted exact response button/foreground verification; emulator rerun required.
+- Added real allowlisted Toybox diagnostics using stdin, not a shell. Added compact prompt fallback on preflight only; preserve current request and verified results, output limit is partial.

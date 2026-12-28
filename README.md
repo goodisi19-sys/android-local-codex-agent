@@ -22,3 +22,7 @@ Confirmed changes continue the same task within its original bounded model-call 
 ### 0.9 deterministic tools (in verification)
 
 Explicit single-operation local file reads and root listing now work without a loaded model; compound or ambiguous requests keep the normal model path. Responses are labeled as local tool results, bounded, and not passed as raw history to the model. The JSON plan parser accepts one exact fenced JSON value and supports a single bounded repair after validation failure without executing the rejected action. Scoped repository issues, PR and branch comparison expose limited, redacted metadata only; no raw patch or issue body. No device performance or live GitHub access claim.
+
+### 0.10 terminal diagnostics and context recovery (in verification)
+
+The terminal backend executes only fixed Android Toybox applets `sha256sum`, `wc -l`, and `wc -c`, reading a bounded verified app-private file snapshot via stdin. No shell, arbitrary commands, network, or writes. It enforces timeout/cancellation and returns only the digest/count. Exact direct requests and model tool proposals share the same backend. If the runtime rejects a prompt for context before generation, the agent retries once with compact tool schemas and may omit only preceding ordinary chat, retaining the current request and host results. Truncated generation is reported as partial and never executes a partial plan. Real Android execution must be verified by the emulator scenario; Gradle and Python execution on-device remain unimplemented.

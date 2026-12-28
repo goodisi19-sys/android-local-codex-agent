@@ -59,4 +59,22 @@ class DirectReadToolsTest {
             assertFalse(secret.text.contains("secretmaterial"))
         } finally { root.deleteRecursively() }
     }
+    @Test fun exactTerminalRequestWithoutArbitraryShell() {
+        val root = Files.createTempDirectory("direct-diag").toFile()
+        try {
+            java.io.File(root,"a.txt").writeText("a\nb")
+            val runner=object: SafeTerminal.Runner{
+                override fun run(argv:List<String>,cwd:java.io.File,input:ByteArray,timeoutMs:Long,cancelled:()->Boolean):SafeTerminal.ProcessResult{
+                    assertEquals(listOf(SafeTerminal.TOYBOX,"wc","-c"),argv)
+                    assertArrayEquals("a\nb".toByteArray(),input)
+                    return SafeTerminal.ProcessResult(0,"3\n")
+                }
+            }
+            val result=DirectReadTools.run("wc -c a.txt",WorkspaceTools(root),SafeTerminal(root,runner))!!
+            assertEquals("Bytes: 3",result.text)
+            assertTrue(result.success)
+            assertNull(DirectReadTools.recognize("wc -c a.txt; rm a.txt"))
+            assertNull(DirectReadTools.recognize("python a.py"))
+        } finally {root.deleteRecursively()}
+    }
 }

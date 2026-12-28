@@ -245,8 +245,6 @@ data class AgentScreenActions(
 @Composable
 fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenActions(), modifier: Modifier = Modifier) {
     var menuOpen by remember { mutableStateOf(false) }
-    val clipboard = LocalClipboardManager.current
-
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -286,7 +284,7 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
             modifier = Modifier.fillMaxSize().padding(scaffoldPadding).consumeWindowInsets(scaffoldPadding).imePadding(),
         ) {
             when (state.page) {
-                AgentPage.Chat -> ChatPage(state, actions, clipboard)
+                AgentPage.Chat -> ChatPage(state, actions)
                 AgentPage.Tasks -> TasksPage(state.tasks, actions)
                 AgentPage.TaskDetails -> TaskDetailsPage(state.tasks.firstOrNull { it.id == state.selectedTask?.id }, actions)
                 AgentPage.Models -> ModelsPage(state, actions)
@@ -323,7 +321,7 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
 }
 
 @Composable
-private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenActions, clipboard: androidx.compose.ui.platform.ClipboardManager) {
+private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenActions) {
     if (state.busy) {
         Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -379,7 +377,7 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
         items(state.messages, key = { it.id }) { message ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start) {
                 Card(
-                    modifier = Modifier.fillMaxWidth(if (message.fromUser) .88f else .97f),
+                    modifier = Modifier.fillMaxWidth(if (message.fromUser) .88f else .97f).testTag("chat_bubble"),
                     shape = RoundedCornerShape(18.dp),
                     colors = CardDefaults.cardColors(containerColor = if (message.fromUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant),
                 ) {
@@ -390,7 +388,7 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 message.timeLabel?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                                 Spacer(Modifier.weight(1f))
-                                if (!message.fromUser) TextButton(onClick = { clipboard.setText(AnnotatedString(message.text)); actions.onCopy(message) }) { Text("Копировать") }
+                                if (!message.fromUser) TextButton(onClick = { actions.onCopy(message) }) { Text("Копировать") }
                             }
                         }
                     }

@@ -116,7 +116,8 @@ class EmbeddedGenieX private constructor(
     @Synchronized override fun complete(messages: List<ChatMessage>, maxTokens: Int): ChatReply {
         val result = timedComplete(messages, maxTokens)
         check(result.reply.content.isNotBlank()) { "Embedded inference returned empty content" }
-        check(result.nativeProfile.stopReason !in setOf("length", "user")) { "Generation was stopped or reached its token limit" }
+        if(result.nativeProfile.stopReason=="length") throw io.localcodex.agent.core.ModelOutputLimitException()
+        check(result.nativeProfile.stopReason!="user") { "Generation was stopped" }
         check(result.nativeProfile.promptTokens + result.nativeProfile.generatedTokens <= contextTokens) { "Context limit exceeded" }
         return result.reply
     }

@@ -79,4 +79,35 @@ class PlanRepairTest {
             assertEquals(1,issues)
         } finally {root.deleteRecursively()}
     }
+    @Test fun contextFallbackPreservesLatestRequestWithoutOldHistory() {
+        val root = Files.createTempDirectory("compact-context").toFile()
+        try {
+            var calls=0; var originalLength=0
+            val model=ChatClient{ messages,_ ->
+                calls++
+                if(calls==1){
+                    originalLength=messages.first().content.length
+                    assertTrue(messages.any { it.content=="previous task" })
+                    throw ContextBudgetException()
+                }
+                assertTrue(messages.first().content.length<originalLength)
+                assertFalse(messages.any {it.content=="previous task"})
+                assertEquals("new request",messages.last().content)
+                ChatReply("""{"type":"final","text":"done"}""","test")
+            }
+            val result=BoundedAgentLoop(model,WorkspaceTools(root)).run("new request",history=listOf(ChatMessage("user","previous task"),ChatMessage("assistant","old reply")))
+            assertEquals(AgentTurn.Kind.FINAL,result.kind)
+            assertEquals(2,calls)
+        } finally {root.deleteRecursively()}
+    }
+
+    @Test fun truncatedModelOutputIsPartialWithoutMutation() {
+        val root = Files.createTempDirectory("output-limit").toFile()
+        try {
+            val model=ChatClient{_,_->throw ModelOutputLimitException()}
+            val turn=BoundedAgentLoop(model,WorkspaceTools(root)).run("write a file")
+            assertEquals(AgentTurn.Kind.PARTIAL,turn.kind)
+            assertTrue(root.listFiles()!!.isEmpty())
+        } finally {root.deleteRecursively()}
+    }
 }

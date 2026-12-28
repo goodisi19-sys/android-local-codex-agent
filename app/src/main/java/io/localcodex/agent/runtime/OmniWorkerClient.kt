@@ -118,6 +118,8 @@ class OmniWorkerClient private constructor(
         val request = Lcw1.request(messages, maxTokens)
         val response = worker.exchange(request, GENERATION_TIMEOUT_MS) { closing.get() }
         lastMetrics = response.metrics
+        if (!response.ok && response.reason=="context_limit") throw io.localcodex.agent.core.ContextBudgetException()
+        if (response.ok && response.reason in setOf("token_limit","byte_limit")) throw io.localcodex.agent.core.ModelOutputLimitException()
         check(response.ok && response.reason in setOf("eos","template_stop")) {
             "Worker inference failed or exceeded its output/context budget"
         }

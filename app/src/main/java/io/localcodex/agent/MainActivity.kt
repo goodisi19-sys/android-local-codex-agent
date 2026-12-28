@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
     private var pending: Pending? = null
     private var confirmationExpiryJob: Job? = null
     private lateinit var workspace: WorkspaceTools
+    private lateinit var safeTerminal: SafeTerminal
     private lateinit var workspaceDir: File
     private var exportSource: File? = null
     private var exportLabel: String = ""
@@ -132,6 +133,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         workspaceDir = File(filesDir, "workspace").apply { mkdirs() }
         workspace = WorkspaceTools(workspaceDir)
+        safeTerminal = SafeTerminal(workspaceDir)
         sessions = SessionStore(File(noBackupFilesDir, "local-agent-session"))
         receiptJournal = VerifiedActionJournal(File(noBackupFilesDir,"verified-action-receipts.json"))
         modelStore = ModelStore(File(filesDir, "models"))
@@ -170,6 +172,10 @@ class MainActivity : ComponentActivity() {
                 AgentScreen(state, AgentScreenActions(
                     onPageChange = { state = state.copy(page = it); if(it==AgentPage.Logs) refreshVerifiedReceipts() },
                     onDraftChange = { state = state.copy(draft = it) },
+                    onCopy = { message ->
+                        val clipboard=getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Ответ",message.text))
+                    },
                     onVoiceInput = { startVoiceInput() },
                     onSend = { send(it) },
                     onStop = { stop() },
@@ -522,7 +528,7 @@ class MainActivity : ComponentActivity() {
         val direct = DirectReadTools.recognize(text)
         if (direct != null) {
             perform(null, allowPause=false, operationTitle="Локальный инструмент чтения") { cancel ->
-                val result = DirectReadTools.run(text, workspace, cancel::get)
+                val result = DirectReadTools.run(text, workspace, safeTerminal, cancel::get)
                     ?: return@perform AgentTurn(AgentTurn.Kind.ERROR, "Запрос не распознан.")
                 AgentTurn(if(result.success) AgentTurn.Kind.FINAL else AgentTurn.Kind.ERROR,
                     DIRECT_RESULT_PREFIX + result.text)
@@ -574,7 +580,7 @@ class MainActivity : ComponentActivity() {
             runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim(),state.githubBaseBranch.trim()) }.getOrNull()
         } else null
         val taskId=UUID.randomUUID().toString()
-        val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter,receiptTaskId=taskId,receiptSink={receiptJournal.record(it)})
+        val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter,receiptTaskId=taskId,receiptSink={receiptJournal.record(it)},terminal=safeTerminal)
         perform(loop,resumeTaskId=taskId) { cancel -> loop.run(text, cancelled=cancel::get,history=history,paused=pauseFlag::get) }
     }
     private fun perform(loop: BoundedAgentLoop?, allowPause:Boolean=true, resumeTaskId:String?=null, operationTitle:String="Локальный запрос", action: (AtomicBoolean) -> AgentTurn) {

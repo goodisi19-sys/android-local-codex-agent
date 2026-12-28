@@ -112,10 +112,18 @@ class ActivitySmokeTest {
                 ui.waitForIdle()
                 screenshot(context, "chat-answer")
                 // The latest message is a final reply. Copy its actual text via the UI.
-                ui.onAllNodesWithText("Копировать").onLast().performClick()
-                scenario.onActivity { activity ->
-                    val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    assertEquals(answer,clipboard.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString())
+                val copy = ui.onNode(hasText("Копировать") and hasAnyAncestor(hasTestTag("chat_bubble") and hasAnyDescendant(hasText(answer))))
+                copy.assertIsDisplayed().performClick()
+                ui.waitForIdle()
+                ui.waitUntil(10000) {
+                    var copied = false
+                    scenario.onActivity { activity ->
+                        if(activity.hasWindowFocus()) {
+                            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            copied = clipboard.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString() == answer
+                        }
+                    }
+                    copied
                 }
                 assertEquals(2,calls.get())
                 assertNull(error.get())
@@ -123,11 +131,18 @@ class ActivitySmokeTest {
             // Launch a fresh activity instance with the same persisted Android sandbox.
             ActivityScenario.launch(MainActivity::class.java).use {
                 // Restart defaults to embedded mode, with no loaded model. A clear local read still works.
+                ui.waitUntil(15000) { ui.onAllNodesWithText(answer).fetchSemanticsNodes().isNotEmpty() }
                 ui.onNodeWithTag("chat_input").performClick()
                 ui.onNodeWithTag("chat_input").performTextInput("прочитай файл ui-smoke.txt")
                 ui.onNodeWithTag("chat_send").performClick()
                 val directAnswer="Результат локального инструмента (без модели):\nsynthetic smoke"
                 ui.waitUntil(15000) { ui.onAllNodesWithText(directAnswer).fetchSemanticsNodes().isNotEmpty() }
+                assertEquals(2,calls.get())
+                ui.onNodeWithTag("chat_input").performTextInput("sha256sum ui-smoke.txt")
+                ui.onNodeWithTag("chat_send").performClick()
+                val hash=java.security.MessageDigest.getInstance("SHA-256").digest("synthetic smoke".toByteArray()).joinToString(""){ "%02x".format(it) }
+                val digestAnswer="Результат локального инструмента (без модели):\nSHA-256: $hash"
+                ui.waitUntil(15000) { ui.onAllNodesWithText(digestAnswer).fetchSemanticsNodes().isNotEmpty() }
                 assertEquals(2,calls.get())
                 ui.onNodeWithTag("main_menu").performClick()
                 ui.onNodeWithText("Журнал").performClick()

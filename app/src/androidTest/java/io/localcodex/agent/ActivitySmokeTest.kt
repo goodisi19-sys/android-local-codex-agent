@@ -98,12 +98,17 @@ class ActivitySmokeTest {
                 ui.waitUntil(15000) { ui.onAllNodesWithTag("confirm_action").fetchSemanticsNodes().isNotEmpty() }
                 assertFalse("Write must not occur before approval",file.exists())
                 ui.onNodeWithTag("confirm_action").performClick()
-                ui.waitUntil(15000) { ui.onAllNodesWithText(answer).fetchSemanticsNodes().isNotEmpty() }
-                assertEquals("synthetic smoke",file.readText())
                 if (Build.VERSION.SDK_INT >= 30) {
                     scenario.onActivity { it.window.insetsController?.hide(WindowInsets.Type.ime()) }
                     ui.waitUntil(10000) { var hidden = false; scenario.onActivity { hidden = it.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false }; hidden }
                 }
+                try {
+                    ui.waitUntil(20000) { ui.onAllNodesWithText(answer).fetchSemanticsNodes().isNotEmpty() }
+                } catch(t: Throwable) {
+                    screenshot(context,"chat-failure")
+                    throw AssertionError("Final reply did not appear; mock calls=${calls.get()}, mock error=${error.get()?.javaClass?.simpleName}",t)
+                }
+                assertEquals("synthetic smoke",file.readText())
                 ui.waitForIdle()
                 screenshot(context, "chat-answer")
                 // The latest message is a final reply. Copy its actual text via the UI.
@@ -117,6 +122,13 @@ class ActivitySmokeTest {
             }
             // Launch a fresh activity instance with the same persisted Android sandbox.
             ActivityScenario.launch(MainActivity::class.java).use {
+                // Restart defaults to embedded mode, with no loaded model. A clear local read still works.
+                ui.onNodeWithTag("chat_input").performClick()
+                ui.onNodeWithTag("chat_input").performTextInput("прочитай файл ui-smoke.txt")
+                ui.onNodeWithTag("chat_send").performClick()
+                val directAnswer="Результат локального инструмента (без модели):\nsynthetic smoke"
+                ui.waitUntil(15000) { ui.onAllNodesWithText(directAnswer).fetchSemanticsNodes().isNotEmpty() }
+                assertEquals(2,calls.get())
                 ui.onNodeWithTag("main_menu").performClick()
                 ui.onNodeWithText("Журнал").performClick()
                 ui.waitUntil(15000) { ui.onAllNodesWithText("Write complete: $path").fetchSemanticsNodes().isNotEmpty() }

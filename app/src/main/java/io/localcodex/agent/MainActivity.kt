@@ -35,6 +35,8 @@ class MainActivity : ComponentActivity() {
     private var job: Job? = null
     private var stopTask: Job? = null
     private var activeTaskId: String? = null
+    private var activeUsesRuntime = false
+    private val DIRECT_RESULT_PREFIX = "Результат локального инструмента (без модели):\n"
     private var stopped: AtomicBoolean? = null
     private var pauseFlag=AtomicBoolean(false)
     private var pending: Pending? = null
@@ -195,13 +197,14 @@ class MainActivity : ComponentActivity() {
                     onGitHubAgentEnabled = { enabled -> if(!state.busy && !state.embeddedLoading && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
                     onGitHubConnect = { credential -> connectGithub(credential) },
                     onGitHubTest = { connectGithub(null) },
-                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
-                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null); githubRuns() } },
+                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubOverview=null,githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
+                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubOverview=null,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null); githubRuns() } },
                     onGitHubRefreshRuns = { githubRuns() },
+                    onGitHubOverview = { githubOverview() },
                     onGitHubFilePathChange = { state = state.copy(githubFilePath=it,githubFileText=null) },
                     onGitHubReadFile = { githubFile() },
-                    onGitHubBaseBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubBaseBranch=it) },
-                    onGitHubDevBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubDevBranch=it,githubOldContent=null,githubNewContent="") },
+                    onGitHubBaseBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubOverview=null,githubBaseBranch=it) },
+                    onGitHubDevBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubOverview=null,githubDevBranch=it,githubOldContent=null,githubNewContent="") },
                     onGitHubEditPathChange = { state = state.copy(githubEditPath=it,githubOldContent=null,githubNewContent="") },
                     onGitHubNewContentChange = { state = state.copy(githubNewContent=it) },
                     onGitHubCommitMessageChange = { state = state.copy(githubCommitMessage=it) },
@@ -371,6 +374,23 @@ class MainActivity : ComponentActivity() {
                 githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null,githubArtifacts=emptyList())
         }
     }
+    private fun githubOverview() {
+        val repo = selectedRepo() ?: return
+        val base = state.githubBaseBranch.trim(); val dev = state.githubDevBranch.trim()
+        if(state.githubBusy || state.busy || state.confirmation!=null || dev.isBlank() || dev.lowercase() in setOf("main","master")) return
+        state=state.copy(githubBusy=true,githubOverview=null)
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO) {
+                val adapter=GitHubScopedTools(GitHubClient(githubTokens),repo,dev,base)
+                listOf("Issues" to {adapter.issues()}, "Pull requests" to {adapter.pullRequests()}, "Изменения ветки" to {adapter.changes()})
+                    .joinToString("\n\n"){ (label,fetch) -> label+":\n"+runCatching{fetch()}.getOrDefault("Не удалось получить данные.") }
+            }
+            if(selectedRepo()!=repo || state.githubBaseBranch.trim()!=base || state.githubDevBranch.trim()!=dev) {
+                state=state.copy(githubBusy=false); return@launch
+            }
+            state=state.copy(githubBusy=false,githubOverview=result)
+        }
+    }
     private fun githubFile() {
         val repo=selectedRepo() ?: return
         val path=state.githubFilePath.trim()
@@ -493,9 +513,22 @@ class MainActivity : ComponentActivity() {
     private fun checkpoint(phase: TaskPhase) { uiScope.launch(sessionIO) { runCatching { sessions.checkpoint(phase) } } }
     private fun send(text: String) {
         if (state.busy || state.githubBusy || state.testingApi || state.benchmarking || state.omniProbing || state.embeddedLoading || state.confirmation != null || pending!=null || githubPending!=null || exportSource!=null || importInFlight || clearingChat || text.isBlank()) return
-        val history=state.messages.takeLast(12).map { ChatMessage(if(it.fromUser) "user" else "assistant",it.text) }
+        val history=state.messages.takeLast(12).map {
+            val value=if(!it.fromUser && it.text.startsWith(DIRECT_RESULT_PREFIX)) "Локальный инструмент чтения завершён; данные не добавлены в историю модели." else it.text
+            ChatMessage(if(it.fromUser) "user" else "assistant",value)
+        }
         append(text, true)
         state = state.copy(draft = "")
+        val direct = DirectReadTools.recognize(text)
+        if (direct != null) {
+            perform(null, allowPause=false, operationTitle="Локальный инструмент чтения") { cancel ->
+                val result = DirectReadTools.run(text, workspace, cancel::get)
+                    ?: return@perform AgentTurn(AgentTurn.Kind.ERROR, "Запрос не распознан.")
+                AgentTurn(if(result.success) AgentTurn.Kind.FINAL else AgentTurn.Kind.ERROR,
+                    DIRECT_RESULT_PREFIX + result.text)
+            }
+            return
+        }
         if(state.runtimeMode==AgentRuntimeMode.Embedded && state.autoRouting && omni==null) {
             val choices=MeasuredModelSelector.ranked(text,ModelCatalog.models.filter{it.id in verifiedSpecs},routeStore.records())
             val decision=choices.firstOrNull()
@@ -538,22 +571,23 @@ class MainActivity : ComponentActivity() {
     private fun run(text: String, c: ChatClient, history: List<ChatMessage>) {
         val repo=selectedRepo()
         val adapter = if(state.githubAgentEnabled && state.githubLogin!=null && repo!=null) {
-            runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim()) }.getOrNull()
+            runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim(),state.githubBaseBranch.trim()) }.getOrNull()
         } else null
         val taskId=UUID.randomUUID().toString()
         val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter,receiptTaskId=taskId,receiptSink={receiptJournal.record(it)})
         perform(loop,resumeTaskId=taskId) { cancel -> loop.run(text, cancelled=cancel::get,history=history,paused=pauseFlag::get) }
     }
-    private fun perform(loop: BoundedAgentLoop, allowPause:Boolean=true, resumeTaskId:String?=null, action: (AtomicBoolean) -> AgentTurn) {
+    private fun perform(loop: BoundedAgentLoop?, allowPause:Boolean=true, resumeTaskId:String?=null, operationTitle:String="Локальный запрос", action: (AtomicBoolean) -> AgentTurn) {
         val cancel = AtomicBoolean(false)
         stopped = cancel
         stopTask = null
         pauseFlag=AtomicBoolean(false)
         val tid=resumeTaskId ?: UUID.randomUUID().toString()
         activeTaskId=tid
-        state = state.copy(busy=true,paused=false,pauseAvailable=allowPause,activeTaskTitle="Локальный запрос",confirmation=null,
-            tasks=(if(resumeTaskId!=null && state.tasks.any{it.id==tid}) state.tasks.map{if(it.id==tid)it.copy(state="Выполняется") else it} else (listOf(AgentTaskRow(tid,"Локальная задача","Модель и инструменты","Выполняется"))+state.tasks).take(30)))
-        logEvent("INFO","Задача запущена: ${if(state.runtimeMode==AgentRuntimeMode.Embedded) state.embeddedModelId else "localhost"}")
+        activeUsesRuntime=loop!=null
+        state = state.copy(busy=true,paused=false,pauseAvailable=allowPause,activeTaskTitle=operationTitle,confirmation=null,
+            tasks=(if(resumeTaskId!=null && state.tasks.any{it.id==tid}) state.tasks.map{if(it.id==tid)it.copy(state="Выполняется") else it} else (listOf(AgentTaskRow(tid,operationTitle,if(loop==null) "Чтение без модели" else "Модель и инструменты","Выполняется"))+state.tasks).take(30)))
+        logEvent("INFO","Задача запущена: ${if(loop==null) "локальный инструмент чтения" else if(state.runtimeMode==AgentRuntimeMode.Embedded) state.embeddedModelId else "localhost"}")
         checkpoint(TaskPhase.RUNNING)
         job = uiScope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -565,7 +599,7 @@ class MainActivity : ComponentActivity() {
             if(result.receiptPersistenceFailed) append("Действие выполнено, но постоянный журнал не сохранился. Проверьте результат перед повтором.", false)
             if(omni?.isAlive()==false) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}}; state=state.copy(embeddedReady=false,embeddedStatus="Процесс Omni остановлен; загрузите модель снова") }
             if (cancel.get()) {
-                result.confirmation?.let { loop.reject(it.token) }
+                result.confirmation?.let { loop?.reject(it.token) }
                 state=state.copy(busy=false,paused=false,pauseAvailable=false,activeTaskTitle=null,tasks=state.tasks.map{if(it.id==tid)it.copy(state="Остановлена") else it})
                 logEvent("INFO","Задача остановлена")
                 checkpoint(TaskPhase.INTERRUPTED)
@@ -578,7 +612,8 @@ class MainActivity : ComponentActivity() {
             when(result.kind) {
                 AgentTurn.Kind.NEEDS_CONFIRMATION -> {
                     val req = result.confirmation ?: return@launch
-                    pending = Pending(req.token,loop,tid)
+                    val activeLoop=loop ?: error("Read-only operation cannot propose a mutation")
+                    pending = Pending(req.token,activeLoop,tid)
                     checkpoint(TaskPhase.AWAITING_CONFIRMATION)
                     showConfirmation(AgentConfirmation(req.token,"Подтверждение действия",req.summary))
                 }
@@ -654,7 +689,7 @@ class MainActivity : ComponentActivity() {
         if(!cancel.compareAndSet(false,true)) return
         pauseFlag.set(false)
         state = state.copy(activeTaskTitle="Остановка…")
-        stopTask = uiScope.launch(Dispatchers.IO) { embedded?.let { active -> runCatching { active.stopGeneration() } }; omni?.let { active -> runCatching { active.stop() } } }
+        if(activeUsesRuntime) stopTask = uiScope.launch(Dispatchers.IO) { embedded?.let { active -> runCatching { active.stopGeneration() } }; omni?.let { active -> runCatching { active.stop() } } }
     }
     private fun removeModel() {
         if(state.busy || state.downloadingModel || state.embeddedLoading || state.benchmarking || state.testingApi || state.confirmation!=null) return

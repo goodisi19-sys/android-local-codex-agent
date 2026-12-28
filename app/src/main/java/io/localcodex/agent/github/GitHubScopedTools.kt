@@ -15,6 +15,7 @@ class GitHubScopedTools(
     private val client: GitHubClient,
     private val repo: RepoRef,
     private val branch: String,
+    private val baseBranch: String? = null,
 ) : ScopedAgentTools {
     init { require(branch.isNotBlank() && branch.lowercase() !in setOf("main","master")) }
 
@@ -59,6 +60,22 @@ class GitHubScopedTools(
         return result.toString() + suffix
     }
 
+    override fun issues(): String {
+        val rows=client.issues(repo, page=1, perPage=10)
+        return boundedStatus("Issues (first page, up to 10):\n" + rows.joinToString("\n") { "#${it.number} [${it.state}] ${it.title}" })
+    }
+    override fun pullRequests(): String {
+        val rows=client.pullRequests(repo, page=1, perPage=10)
+        return boundedStatus("Pull requests (first page, up to 10):\n" + rows.joinToString("\n") { "#${it.number} [${if(it.merged) "merged" else it.state}] ${it.title}" })
+    }
+    override fun changes(): String {
+        val base=baseBranch ?: return "Branch comparison unavailable: base not selected."
+        if(base==branch) return "Branch comparison unavailable: select separate branches."
+        val result=client.compareBranches(repo,base,branch,limit=30)
+        val rows=result.files.joinToString("\n") { "${it.status}: ${it.path}" }
+        return boundedStatus("Selected branch vs selected base: ${result.status}; ahead ${result.aheadBy}, behind ${result.behindBy}\n"+
+            rows + if(result.truncated) "\n[Some files omitted]" else "")
+    }
     override fun read(path: String): String {
         checkPath(path, mutation = false)
         val listing = client.listFiles(repo, branch, 500)

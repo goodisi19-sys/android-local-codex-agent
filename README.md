@@ -18,3 +18,7 @@ The local agent can discover visible app-private files, run bounded literal text
 ### 0.8 task continuation (CI verified, device pending)
 
 Confirmed changes continue the same task within its original bounded model-call budget. Every subsequent change still requires a separate exact-payload confirmation. Verified host results remain visible even if the follow-up step fails or is stopped. Pending approvals are never replayed across tasks or after expiry. Confirmed host action receipts are persisted in an app-private redacted ledger with no replay. [Android CI run](https://github.com/goodisi19-sys/android-local-codex-agent/actions/runs/52286488914) passed unit tests, lint and assembly for commit `bdc63e2`; installation, actual Android inference and keyboard behavior are separate acceptance gates.
+
+### 0.9 deterministic tools (in verification)
+
+Explicit single-operation local file reads and root listing now work without a loaded model; compound or ambiguous requests keep the normal model path. Responses are labeled as local tool results, bounded, and not passed as raw history to the model. The JSON plan parser accepts one exact fenced JSON value and supports a single bounded repair after validation failure without executing the rejected action. Scoped repository issues, PR and branch comparison expose limited, redacted metadata only; no raw patch or issue body. No device performance or live GitHub access claim.

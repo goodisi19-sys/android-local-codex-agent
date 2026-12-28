@@ -171,6 +171,65 @@ class GitHubClient(
         return GitHubTreeListing(head, files.toList(), capped || result.optionalBool("truncated") != false)
     }
 
+    /** Safe issue metadata for one explicitly selected repository. Bodies are never returned. */
+    fun issues(repo: RepoRef, page: Int = 1, perPage: Int = 30): List<GitHubIssueSummary> {
+        validateRepo(repo); require(page in 1..10000 && perPage in 1..100)
+        val root = (getJson(repoPath(repo, "/issues?state=all&per_page=$perPage&page=$page")) as? JsonValue.Arr ?: error("Invalid issue page"))
+        require(root.values.size <= perPage) { "Issue response exceeds requested page" }
+        return root.values.mapNotNull { value ->
+            val item = value.asObject()
+            if (item.containsKey("pull_request")) return@mapNotNull null
+            val number = exactCount(item,"number"); require(validId(number))
+            val title = safeMetadata(item.requiredString("title"), 240)
+            val state = item.requiredString("state"); require(state in setOf("open", "closed"))
+            val url="https://github.com/${repo.owner}/${repo.name}/issues/$number"
+            require(item.requiredString("html_url").equals(url,ignoreCase=true)) { "Issue belongs to another repository" }
+            GitHubIssueSummary(number, title, state, url)
+        }
+    }
+
+    /** Safe PR metadata for one explicitly selected repository. No descriptions/comments are exposed. */
+    fun pullRequests(repo: RepoRef, page: Int = 1, perPage: Int = 30): List<GitHubPullRequestSummary> {
+        validateRepo(repo); require(page in 1..10000 && perPage in 1..100)
+        val root = (getJson(repoPath(repo, "/pulls?state=all&per_page=$perPage&page=$page")) as? JsonValue.Arr ?: error("Invalid PR page"))
+        require(root.values.size <= perPage) { "PR response exceeds requested page" }
+        return root.values.map { value -> val item=value.asObject(); val number=exactCount(item,"number"); require(validId(number))
+            val state=item.requiredString("state"); require(state in setOf("open","closed"))
+            require(item.requiredString("html_url").equals("https://github.com/${repo.owner}/${repo.name}/pull/$number",ignoreCase=true))
+            val baseRepo=item.getValue("base").asObject().getValue("repo").asObject().requiredString("full_name")
+            require(baseRepo.equals("${repo.owner}/${repo.name}",ignoreCase=true))
+            GitHubPullRequestSummary(number,safeMetadata(item.requiredString("title"),240),state,item.optionalString("merged_at")!=null,
+                item.getValue("head").asObject().requiredString("ref").let{safeMetadata(it,128)}, item.getValue("base").asObject().requiredString("ref").let{safeMetadata(it,128)}) }
+    }
+
+    /** Compare two explicit branches; returns names/status only, never patch bodies. */
+    fun compareBranches(repo: RepoRef, base: String, head: String, limit: Int = 100): GitHubBranchComparison {
+        validateRepo(repo); validateBranch(base); validateBranch(head); require(base != head && limit in 1..100)
+        val baseSha=branchSha(repo,base); val headSha=branchSha(repo,head)
+        val root=getJson(repoPath(repo,"/compare/$baseSha...$headSha")).asObject()
+        require(root.getValue("base_commit").asObject().requiredString("sha")==baseSha) { "Unexpected comparison base" }
+        val status=root.requiredString("status"); require(status in setOf("ahead","behind","diverged","identical"))
+        val values=(root["files"] as? JsonValue.Arr)?.values ?: error("Missing changed files")
+        val rows=values.take(limit).mapNotNull { v ->
+            val f=v.asObject(); val fileStatus=f.requiredString("status")
+            require(fileStatus in setOf("added","removed","modified","renamed","copied","changed","unchanged"))
+            val path=f.requiredString("filename")
+            if (!runCatching { validatePath(path); isModelReadablePath(path) && SecretRedactor.redact(path)==path && safeMetadata(path,512)==path }.getOrDefault(false)) null
+            else GitHubChangedFile(path,fileStatus)
+        }
+        return GitHubBranchComparison(status,exactCount(root,"ahead_by"),exactCount(root,"behind_by"),rows,values.size>limit || values.size>=300 || rows.size<minOf(values.size,limit))
+    }
+
+    private fun safeMetadata(raw: String, max: Int): String {
+        require(raw.length <= max && raw.none { it.isISOControl() || it.code in 0x202a..0x202e || it.code in 0x2066..0x2069 })
+        return SecretRedactor.redact(raw)
+    }
+    private fun exactCount(fields: Map<String,JsonValue>, key: String): Long {
+        val n=(fields[key] as? JsonValue.Num)?.value ?: error("Missing numeric field")
+        require(n.isFinite() && n in 0.0..9_007_199_254_740_991.0 && n==n.toLong().toDouble())
+        return n.toLong()
+    }
+
     fun workflowRuns(repo: RepoRef, page: Int = 1, perPage: Int = 30): List<WorkflowRun> {
         validateRepo(repo); require(page in 1..10000 && perPage in 1..100)
         val o = getJson(repoPath(repo, "/actions/runs?per_page=$perPage&page=$page")).asObject()
@@ -525,3 +584,9 @@ class UrlConnectionTransport : GitHubTransport {
         } finally { c.disconnect() }
     }
 }
+
+
+data class GitHubIssueSummary(val number: Long, val title: String, val state: String, val url: String?)
+data class GitHubPullRequestSummary(val number: Long, val title: String, val state: String, val merged: Boolean, val headBranch: String, val baseBranch: String)
+data class GitHubChangedFile(val path: String, val status: String)
+data class GitHubBranchComparison(val status: String, val aheadBy: Long, val behindBy: Long, val files: List<GitHubChangedFile>, val truncated: Boolean)

@@ -63,8 +63,9 @@ jobs:
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/smoke"
-          for n in chat-before chat-keyboard chat-answer; do
+          for n in chat-before chat-keyboard chat-answer chat-failure; do
             adb exec-out run-as io.localcodex.agent.smoke cat "files/$n.png" > "$RUNNER_TEMP/smoke/$n.png" || rm -f "$RUNNER_TEMP/smoke/$n.png"
+            test "$(head -c 4 "$RUNNER_TEMP/smoke/$n.png" | od -An -tx1 | tr -d ' \n')" = 89504e47 || rm -f "$RUNNER_TEMP/smoke/$n.png"
           done
           adb logcat -d > "$RUNNER_TEMP/smoke/logcat.txt" || true
           adb exec-out screencap -p > "$RUNNER_TEMP/smoke/screen.png" || true

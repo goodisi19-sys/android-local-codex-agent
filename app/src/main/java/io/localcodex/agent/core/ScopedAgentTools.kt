@@ -9,6 +9,9 @@ interface ScopedAgentTools {
     fun list(): String
     /** Selected branch status summary only; do not return workflow logs or secrets. */
     fun status(): String = "Repository status is unavailable in this adapter."
+    fun issues(): String = "Issue metadata unavailable."
+    fun pullRequests(): String = "Pull request metadata unavailable."
+    fun changes(): String = "Branch comparison unavailable."
     fun read(path: String): String
     fun prepareCommit(path: String, content: String, message: String): ScopedMutation
     fun prepareDispatch(workflow: String): ScopedMutation

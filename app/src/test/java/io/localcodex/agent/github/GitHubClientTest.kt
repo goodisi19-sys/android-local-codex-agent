@@ -267,4 +267,40 @@ class GitHubClientTest {
         val large = FakeTransport(response(200,jobJson()),response(200,"x".repeat(256*1024+1)))
         try { GitHubClient(provider,large).jobLog(repo,42,7); fail("Oversize accepted") } catch (_: IllegalArgumentException) {}
     }
+
+    @Test fun reviewMetadataIsScopedAndBodyFree() {
+        val repo=RepoRef("owner","app")
+        val t=FakeTransport(
+            response(200, """[{"number":12,"title":"Fix api_key=secretvalue","state":"open","html_url":"https://github.com/owner/app/issues/12","body":"PRIVATE BODY"},{"pull_request":{},"number":13}]"""),
+            response(200, """[{"number":13,"title":"Fix bug","state":"closed","html_url":"https://github.com/owner/app/pull/13","body":"PRIVATE BODY","merged_at":"2026-01-01","head":{"ref":"dev/test"},"base":{"ref":"main","repo":{"full_name":"owner/app"}}}]"""),
+            branchResponse("main","a".repeat(40)),branchResponse("dev","b".repeat(40)),
+            response(200, """{"status":"ahead","base_commit":{"sha":"${"a".repeat(40)}"},"ahead_by":1,"behind_by":0,"files":[{"filename":"README.md","status":"modified","patch":"PRIVATE BODY"},{"filename":".env","status":"added"}]}""")
+        )
+        val c=GitHubClient(GitHubTokenProvider{"ghp_abcdefghijklmnopqrstuvwxyz123456"},t)
+        val issue=c.issues(repo).single()
+        assertTrue(issue.title.contains("[REDACTED]"))
+        assertFalse(issue.toString().contains("PRIVATE BODY"))
+        val pr=c.pullRequests(repo).single()
+        assertTrue(pr.merged); assertEquals("main",pr.baseBranch)
+        val cmp=c.compareBranches(repo,"main","dev")
+        assertEquals(listOf(GitHubChangedFile("README.md","modified")),cmp.files)
+        assertTrue(cmp.truncated)
+        assertTrue(t.requests.all{it.method=="GET" && it.url.startsWith("https://api.github.com/repos/owner/app/")})
+        assertTrue(t.requests.last().url.endsWith("/compare/${"a".repeat(40)}...${"b".repeat(40)}"))
+    }
+
+    @Test fun reviewRejectsInvalidIdsAndCrossRepoMetadataBeforeExposure() {
+        val repo=RepoRef("owner","app")
+        val t=FakeTransport(
+            response(200, """[{"number":1.5,"title":"bad","state":"open","html_url":"https://github.com/owner/app/issues/1"}]"""),
+            response(200, """[{"number":1,"title":"bad","state":"open","html_url":"https://github.com/other/app/pull/1","head":{"ref":"dev"},"base":{"ref":"main","repo":{"full_name":"other/app"}}}]"""),
+            branchResponse("main","a".repeat(40)),branchResponse("dev","b".repeat(40)),
+            response(200, """{"status":"ahead","base_commit":{"sha":"${"a".repeat(40)}"},"ahead_by":1.2,"behind_by":0,"files":[]}""")
+        )
+        val c=GitHubClient(GitHubTokenProvider{"ghp_abcdefghijklmnopqrstuvwxyz123456"},t)
+        assertTrue(runCatching{c.issues(repo,page=0)}.isFailure)
+        assertTrue(runCatching{c.issues(repo)}.isFailure)
+        assertTrue(runCatching{c.pullRequests(repo)}.isFailure)
+        assertTrue(runCatching{c.compareBranches(repo,"main","dev")}.isFailure)
+    }
 }

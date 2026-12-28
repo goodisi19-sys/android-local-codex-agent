@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -143,6 +144,7 @@ data class AgentUiState(
     val githubTokenStored: Boolean = false,
     val githubLogin: String? = null,
     val githubStatus: String = "GitHub не проверен",
+    val githubOverview: String? = null,
     val githubRepos: List<AgentGitHubRepo> = emptyList(),
     val githubSelectedRepo: String? = null,
     val githubRuns: List<AgentGitHubRun> = emptyList(),
@@ -210,6 +212,7 @@ data class AgentScreenActions(
     val onGitHubDisconnect: () -> Unit = {},
     val onGitHubSelectRepo: (AgentGitHubRepo) -> Unit = {},
     val onGitHubRefreshRuns: () -> Unit = {},
+    val onGitHubOverview: () -> Unit = {},
     val onGitHubFilePathChange: (String) -> Unit = {},
     val onGitHubReadFile: () -> Unit = {},
     val onGitHubBaseBranchChange: (String) -> Unit = {},
@@ -338,8 +341,13 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
     val atEnd by remember { derivedStateOf { !listState.canScrollForward } }
     // Only user scrolling changes follow mode. New replies do not interrupt reading old messages.
     LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect { event ->
+            if(event is DragInteraction.Start) followLatest = false
+        }
+    }
+    LaunchedEffect(listState) {
         snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (scrolling, canForward) ->
-            if (scrolling) followLatest = !canForward
+            if (!scrolling && !canForward) followLatest = true
         }
     }
     LaunchedEffect(state.messages.lastOrNull()?.id, state.messages.lastOrNull()?.text) {
@@ -721,6 +729,12 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                 Divider()
                 Text("Actions · ${state.githubSelectedRepo}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 TextButton(onClick = actions.onGitHubRefreshRuns, enabled = !state.githubBusy) { Text("Обновить запуски") }
+                TextButton(onClick=actions.onGitHubOverview, enabled=!state.githubBusy && !state.busy && state.confirmation==null && state.githubDevBranch.isNotBlank() && state.githubDevBranch.lowercase() !in setOf("main","master")) { Text("Задачи, PR и изменения ветки") }
+                state.githubOverview?.let { overview ->
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(overview, style=MaterialTheme.typography.bodySmall)
+                    }
+                }
                 if (state.githubRuns.isEmpty()) Text("Нет полученных данных о запусках")
             }
             items(state.githubRuns, key = { it.id }) { run ->

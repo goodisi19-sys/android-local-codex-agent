@@ -16,6 +16,7 @@ public class AccessibilityFixtureActivity extends Activity {
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         button = new Button(this);
+        button.setAllCaps(false); // Exact fixture labels; Material otherwise exposes uppercase text to accessibility.
         button.setText("Details");
         button.setOnClickListener(v -> {
             clicks++;

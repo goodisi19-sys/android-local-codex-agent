@@ -64,6 +64,15 @@ class ConservativeContextBudgetTest {
         assertEquals(committed.text,AgentTurn.Kind.FINAL,committed.kind);assertTrue(f.readText().contains("target()=18"));assertTrue(committed.verifiedActionResults.contains("Patch complete: code.kt"))
         assertEquals(3,calls)
     }}
+    @Test fun externalPromptAdvertisesRangeOnlyWhenRequested(){root{r->
+        val prompts=mutableListOf<String>()
+        val client=ChatClient{messages,_->prompts.add(messages.first().content);ChatReply("""{"type":"final","text":"ok"}""",null)}
+        val loop=BoundedAgentLoop(client,WorkspaceTools(r))
+        loop.run("Узнай идентификатор в data.txt и выведи значение без пояснений.")
+        loop.run("Прочитай строки 70-72 в code.kt.")
+        assertFalse(prompts[0].contains("start_line"))
+        assertTrue(prompts[1].contains("start_line,end_line"))
+    }}
     @Test fun excessiveUserIntentNeverTruncatedOrExecuted(){root{r->
         val request="я".repeat(1400);var attempts=0
         val client=object:ConservativeContextClient{

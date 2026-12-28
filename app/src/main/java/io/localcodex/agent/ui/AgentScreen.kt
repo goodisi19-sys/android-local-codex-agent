@@ -76,10 +76,12 @@ enum class AgentRuntimeMode { Embedded, External }
 
 enum class AgentPage { Chat, Tasks, TaskDetails, Models, GitHub, Device, Logs, Settings }
 
+data class AgentModelOption(val id: String, val label: String, val detail: String, val bytes: Long, val canLoad: Boolean, val source: String = "", val blockedReason: String? = null)
 data class AgentModelRow(val name: String, val detail: String, val isSelected: Boolean = false)
 data class AgentLogRow(val time: String, val level: String, val text: String)
 data class AgentTaskRow(val id: String, val title: String, val detail: String, val state: String)
 data class AgentGitHubRepo(val fullName: String, val detail: String)
+data class AgentGitHubArtifact(val id: String, val name: String, val detail: String)
 data class AgentGitHubRun(val id: String, val title: String, val status: String, val detail: String)
 data class AgentConfirmation(val title: String, val explanation: String, val confirmLabel: String = "Подтвердить")
 
@@ -114,6 +116,11 @@ data class AgentUiState(
     val downloadingModel: Boolean = false,
     val modelDownloadedBytes: Long = 0L,
     val modelTotalBytes: Long = 1117320736L,
+    val embeddedModelId: String = "qwen2.5-1.5b-instruct-q4_k_m",
+    val modelOptions: List<AgentModelOption> = emptyList(),
+    val embeddedBackend: String = "CPU",
+    val benchmarking: Boolean = false,
+    val benchmarkSummary: String? = null,
     val githubBusy: Boolean = false,
     val githubTokenStored: Boolean = false,
     val githubLogin: String? = null,
@@ -123,6 +130,17 @@ data class AgentUiState(
     val githubRuns: List<AgentGitHubRun> = emptyList(),
     val githubFilePath: String = "",
     val githubFileText: String? = null,
+    val githubBaseBranch: String = "",
+    val githubDevBranch: String = "",
+    val githubEditPath: String = "",
+    val githubOldContent: String? = null,
+    val githubNewContent: String = "",
+    val githubCommitMessage: String = "",
+    val githubWorkflow: String = "",
+    val githubDispatchRef: String = "",
+    val githubArtifacts: List<AgentGitHubArtifact> = emptyList(),
+    val githubSelectedRunId: String? = null,
+    val githubWriteStatus: String? = null,
     val deviceDetails: List<String> = emptyList(),
     val screenStatus: String = "Предпросмотр не подготовлен",
     val screenPackage: String = "",
@@ -150,6 +168,10 @@ data class AgentScreenActions(
     val onDownloadModel: () -> Unit = {},
     val onCancelDownload: () -> Unit = {},
     val onLoadEmbeddedModel: () -> Unit = {},
+    val onEmbeddedModelChange: (String) -> Unit = {},
+    val onEmbeddedBackendChange: (String) -> Unit = {},
+    val onBenchmarkEmbedded: () -> Unit = {},
+    val onClearChat: () -> Unit = {},
     val onGitHubConnect: (String) -> Unit = {},
     val onGitHubTest: () -> Unit = {},
     val onGitHubDisconnect: () -> Unit = {},
@@ -157,6 +179,19 @@ data class AgentScreenActions(
     val onGitHubRefreshRuns: () -> Unit = {},
     val onGitHubFilePathChange: (String) -> Unit = {},
     val onGitHubReadFile: () -> Unit = {},
+    val onGitHubBaseBranchChange: (String) -> Unit = {},
+    val onGitHubDevBranchChange: (String) -> Unit = {},
+    val onGitHubEditPathChange: (String) -> Unit = {},
+    val onGitHubNewContentChange: (String) -> Unit = {},
+    val onGitHubCommitMessageChange: (String) -> Unit = {},
+    val onGitHubWorkflowChange: (String) -> Unit = {},
+    val onGitHubDispatchRefChange: (String) -> Unit = {},
+    val onGitHubPrepareBranch: () -> Unit = {},
+    val onGitHubLoadEditFile: () -> Unit = {},
+    val onGitHubPrepareCommit: () -> Unit = {},
+    val onGitHubPrepareDispatch: () -> Unit = {},
+    val onGitHubSelectRun: (AgentGitHubRun) -> Unit = {},
+    val onGitHubDownloadArtifact: (AgentGitHubArtifact) -> Unit = {},
     val onOpenAccessibilitySettings: () -> Unit = {},
     val onScreenPackageChange: (String) -> Unit = {},
     val onPrepareScreenPreview: () -> Unit = {},
@@ -364,10 +399,35 @@ private fun TaskDetailsPage(task: AgentTaskRow?, actions: AgentScreenActions) {
 
 @Composable
 private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
+    val clipboard = LocalClipboardManager.current
+    val selectedOption = state.modelOptions.firstOrNull { it.id == state.embeddedModelId }
+    var downloadReview by remember { mutableStateOf<AgentModelOption?>(null) }
+    downloadReview?.let { option ->
+        AlertDialog(
+            onDismissRequest = { downloadReview = null },
+            title = { Text("Скачать экспериментальные веса?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(option.label, fontWeight = FontWeight.SemiBold)
+                    Text("Размер файла: %.2f ГБ (%s байт). Потребуется соответствующее свободное место и интернет-трафик.".format(option.bytes / 1_000_000_000.0, option.bytes))
+                    Text("Только скачивание. Запуск этой модели в текущем приложении недоступен.")
+                    option.blockedReason?.let { Text(it) }
+                    if (option.source.isNotBlank()) Text(option.source, modifier = Modifier.heightIn(max = 100.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.labelSmall)
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    downloadReview = null
+                    if (selectedOption == option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking) actions.onDownloadModel()
+                }, enabled = selectedOption == option && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking) { Text("Скачать") }
+            },
+            dismissButton = { TextButton(onClick = { downloadReview = null }) { Text("Отмена") } }
+        )
+    }
     LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         item {
             Text("Способ запуска", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            val canChange = !state.busy && !state.embeddedLoading && !state.downloadingModel
+            val canChange = !state.busy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking
             Row(verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = state.runtimeMode == AgentRuntimeMode.Embedded, enabled = canChange, onClick = { actions.onRuntimeModeChange(AgentRuntimeMode.Embedded) })
                 Column { Text("Встроенная модель", style = MaterialTheme.typography.titleMedium); Text("Запуск на устройстве", style = MaterialTheme.typography.bodySmall) }
@@ -380,8 +440,38 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Qwen2.5 1.5B Instruct", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                    Text("Рекомендуемая компактная · Q4_K_M · ≈1,12 ГБ", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("Локальная модель", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    val selectable = !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking
+                    Text("Веса не входят в APK и скачиваются отдельно по выбранной ссылке.", style = MaterialTheme.typography.bodySmall)
+                    if (state.modelOptions.isEmpty()) Text("Каталог моделей не получен.")
+                    state.modelOptions.forEach { option ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = state.embeddedModelId == option.id, enabled = selectable, onClick = { actions.onEmbeddedModelChange(option.id) })
+                            Column(Modifier.weight(1f)) {
+                                Text(option.label, fontWeight = FontWeight.SemiBold)
+                                Text("%.2f ГБ · %s".format(option.bytes / 1_000_000_000.0, option.detail), style = MaterialTheme.typography.bodySmall)
+                                if (!option.canLoad) {
+                                    StatePill("Экспериментальная · только скачивание")
+                                    option.blockedReason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                                }
+                            }
+                        }
+                    }
+                    selectedOption?.takeIf { it.source.isNotBlank() }?.let { option ->
+                        Text("Открытый источник", style = MaterialTheme.typography.labelMedium)
+                        androidx.compose.foundation.text.selection.SelectionContainer {
+                            Text(option.source, style = MaterialTheme.typography.labelSmall)
+                        }
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(option.source)) }) { Text("Копировать ссылку") }
+                    }
+                    Text("Запрошенный backend", style = MaterialTheme.typography.titleSmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        listOf("CPU", "GPU").forEach { engine ->
+                            RadioButton(selected = state.embeddedBackend.equals(engine, ignoreCase = true), enabled = selectable, onClick = { actions.onEmbeddedBackendChange(engine) })
+                            Text(engine)
+                        }
+                    }
+                    Text("Выбор GPU — запрос, а не подтверждение аппаратного ускорения.", style = MaterialTheme.typography.bodySmall)
                     Text(state.embeddedStatus, style = MaterialTheme.typography.bodyMedium)
                     if (state.downloadingModel) {
                         val total = state.modelTotalBytes
@@ -396,11 +486,23 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                     } else if (state.embeddedLoading) {
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     } else if (!state.embeddedInstalled) {
-                        Button(onClick = actions.onDownloadModel, enabled = !state.busy) { Text("Скачать модель (1,12 ГБ)") }
+                        Button(
+                            onClick = { selectedOption?.let { option -> if (option.canLoad) actions.onDownloadModel() else downloadReview = option } },
+                            enabled = selectable && selectedOption != null && selectedOption.bytes > 0L && selectedOption.source.isNotBlank()
+                        ) { Text("Скачать модель (%.2f ГБ)".format((selectedOption?.bytes ?: 0L) / 1_000_000_000.0)) }
                     } else {
-                        if (state.embeddedReady) StatePill("Готова к работе")
-                        else Button(onClick = actions.onLoadEmbeddedModel, enabled = !state.busy && state.runtimeMode == AgentRuntimeMode.Embedded) { Text("Загрузить в память") }
+                        if (selectedOption?.canLoad == true) {
+                            if (state.embeddedReady) StatePill("Выбранная модель готова к работе")
+                            else Button(onClick = actions.onLoadEmbeddedModel, enabled = selectable && state.runtimeMode == AgentRuntimeMode.Embedded) { Text("Загрузить в память") }
+                        } else {
+                            StatePill("Файл загружен · запуск недоступен")
+                        }
                     }
+                    OutlinedButton(onClick = actions.onBenchmarkEmbedded, enabled = selectedOption?.canLoad == true && state.embeddedReady && selectable && state.runtimeMode == AgentRuntimeMode.Embedded) {
+                        Text(if (state.benchmarking) "Измерение…" else "Проверить скорость и качество")
+                    }
+                    if (state.benchmarking) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    state.benchmarkSummary?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
         }
@@ -501,8 +603,9 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                 if (state.githubRuns.isEmpty()) Text("Нет полученных данных о запусках")
             }
             items(state.githubRuns, key = { it.id }) { run ->
-                Card(modifier = Modifier.fillMaxWidth()) {
+                Card(onClick = { actions.onGitHubSelectRun(run) }, enabled = !state.githubBusy, modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (state.githubSelectedRunId == run.id) StatePill("Выбран")
                         Text(run.title, fontWeight = FontWeight.SemiBold)
                         Text(run.status, style = MaterialTheme.typography.labelMedium)
                         Text(run.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -510,6 +613,17 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                 }
             }
             item {
+                Text("Артефакты выбранного запуска", fontWeight = FontWeight.SemiBold)
+                if (state.githubArtifacts.isEmpty()) Text("Нет полученных артефактов")
+            }
+            items(state.githubArtifacts, key = { it.id }) { artifact ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) { Text(artifact.name); Text(artifact.detail, style = MaterialTheme.typography.bodySmall) }
+                    TextButton(onClick = { actions.onGitHubDownloadArtifact(artifact) }, enabled = !state.githubBusy) { Text("Скачать") }
+                }
+            }
+            item {
+                GitHubManualEditor(state, actions)
                 Divider()
                 Text("Чтение файла", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 OutlinedTextField(
@@ -531,6 +645,41 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
     }
 }
 
+
+
+@Composable
+private fun GitHubManualEditor(state: AgentUiState, actions: AgentScreenActions) {
+    var expanded by remember { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Скрыть подготовку изменений" else "Подготовить изменения и сборку") }
+    if (!expanded) return
+    val enabled = !state.githubBusy
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Ветки и файлы", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Операции записи лишь подготавливают запрос. Перед выполнением проверьте точные параметры в окне подтверждения.", style = MaterialTheme.typography.bodySmall)
+            OutlinedTextField(state.githubBaseBranch, actions.onGitHubBaseBranchChange, Modifier.fillMaxWidth(), label = { Text("Базовая ветка") }, singleLine = true, enabled = enabled)
+            OutlinedTextField(state.githubDevBranch, actions.onGitHubDevBranchChange, Modifier.fillMaxWidth(), label = { Text("Ветка разработки") }, singleLine = true, enabled = enabled)
+            Button(onClick = actions.onGitHubPrepareBranch, enabled = enabled && state.githubBaseBranch.isNotBlank() && state.githubDevBranch.isNotBlank() && state.githubBaseBranch != state.githubDevBranch) { Text("Подготовить создание ветки") }
+            OutlinedTextField(state.githubEditPath, actions.onGitHubEditPathChange, Modifier.fillMaxWidth(), label = { Text("Путь к файлу") }, singleLine = true, enabled = enabled)
+            OutlinedButton(onClick = actions.onGitHubLoadEditFile, enabled = enabled && state.githubEditPath.isNotBlank() && state.githubDevBranch.isNotBlank()) { Text("Получить исходный файл") }
+            state.githubOldContent?.let {
+                Text("Исходное содержимое", style = MaterialTheme.typography.labelLarge)
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text(it, modifier = Modifier.fillMaxWidth().heightIn(max = 200.dp).verticalScroll(rememberScrollState()))
+                }
+            }
+            OutlinedTextField(state.githubNewContent, actions.onGitHubNewContentChange, Modifier.fillMaxWidth(), label = { Text("Новое содержимое файла") }, minLines = 4, maxLines = 12, enabled = enabled)
+            OutlinedTextField(state.githubCommitMessage, actions.onGitHubCommitMessageChange, Modifier.fillMaxWidth(), label = { Text("Сообщение коммита") }, singleLine = true, enabled = enabled)
+            Button(onClick = actions.onGitHubPrepareCommit, enabled = enabled && state.githubDevBranch.isNotBlank() && state.githubDevBranch != state.githubBaseBranch && state.githubEditPath.isNotBlank() && state.githubCommitMessage.isNotBlank() && state.githubOldContent != null && state.githubOldContent != state.githubNewContent) { Text("Подготовить коммит") }
+            Divider()
+            Text("Запуск Actions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            OutlinedTextField(state.githubWorkflow, actions.onGitHubWorkflowChange, Modifier.fillMaxWidth(), label = { Text("Workflow (ID или имя файла)") }, singleLine = true, enabled = enabled)
+            OutlinedTextField(state.githubDispatchRef, actions.onGitHubDispatchRefChange, Modifier.fillMaxWidth(), label = { Text("Ветка или тег") }, singleLine = true, enabled = enabled)
+            Button(onClick = actions.onGitHubPrepareDispatch, enabled = enabled && state.githubWorkflow.isNotBlank() && state.githubDispatchRef.isNotBlank()) { Text("Подготовить запуск") }
+            state.githubWriteStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        }
+    }
+}
 
 @Composable
 private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
@@ -600,6 +749,15 @@ private fun SettingsPage(state: AgentUiState, actions: AgentScreenActions) {
         Text("Внешний вид", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         SettingRow("Тёмная тема", "Системная тема приложения", state.darkTheme) { actions.onThemeChange(it) }
         SettingRow("Компактные сообщения", "Больше переписки помещается на экране", state.compactBubbles) { actions.onCompactChange(it) }
+        var showClearChat by remember { mutableStateOf(false) }
+        OutlinedButton(onClick = { showClearChat = true }, enabled = state.messages.isNotEmpty() && !state.busy) { Text("Очистить чат") }
+        if (showClearChat) AlertDialog(
+            onDismissRequest = { showClearChat = false },
+            title = { Text("Очистить текущий чат?") },
+            text = { Text("Переписка текущего чата будет удалена.") },
+            confirmButton = { TextButton(onClick = { showClearChat = false; actions.onClearChat() }) { Text("Очистить") } },
+            dismissButton = { TextButton(onClick = { showClearChat = false }) { Text("Отмена") } }
+        )
         Spacer(Modifier.height(4.dp))
         Text("Подключения и безопасность", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         TextButton(onClick = { actions.onPageChange(AgentPage.Device) }) { Text("Устройство и экран →") }

@@ -15,3 +15,10 @@ val me = github.identity()
 val repos = github.repositories()
 val source = github.file(RepoRef("owner", "repo"), "README.md")
 ```
+
+## Reviewed mutations and run-scoped artifacts
+For UI integration prefer the concrete preview API over the legacy injected callback:
+- `prepareBranch(repo, branch, fromBranch)`, `prepareCommit(repo, branch, path, content, message)`, `prepareDispatch(repo, workflow, branch, inputs)` perform only reads and return immutable preview values. Display **every** field except the opaque token; commit preview includes the full old and new bounded UTF-8 contents and base file SHA. Branch and dispatch previews contain the reviewed commit SHA.
+- Retain the same client and preview in trusted host state (never pass the token to the model). On an explicit user button tap call `executeApproved(preview.token)`; rejection calls `rejectPreview(preview.token)`. A token is consumed exactly once, expires after five minutes, and a new preview invalidates the last one.
+- Main/master and the repository's API-reported default branch are prohibited targets. A stale SHA or conflict fails closed; never auto-retry a write. A branch default or branch head might change remotely between validation and execution; GitHub rulesets are recommended to protect production branches.
+- `artifacts(repo, runId)` lists artifacts of exactly one run. Use `downloadRunArtifactToFile(repo, runId, artifactId, appPrivateDirectory, target)` to stream to a new file under app-private storage. It validates run membership, expiry, reported size and redirect host, sends no bearer to redirect, never extracts or installs the artifact, and deletes incomplete temp files. `downloadRunArtifact` is the bounded in-memory alternative for small artifacts.

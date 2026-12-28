@@ -59,13 +59,13 @@ class GitHubClientTest {
     }
 
     @Test fun workflowDispatchRequiresExactApproval() {
-        val t = FakeTransport(response(204))
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), response(204))
         val repo = RepoRef("owner", "repo")
-        val action = ApprovedMutation.DispatchWorkflow(repo, "build.yml", "main", emptyMap())
+        val action = ApprovedMutation.DispatchWorkflow(repo, "build.yml", "dev", emptyMap())
         val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t, GitHubApprovalGate { it == action })
-        client.dispatchWorkflow(repo, "build.yml", "main")
-        assertEquals("POST", t.requests.single().method)
-        assertTrue(t.requests.single().url.endsWith("/actions/workflows/build.yml/dispatches"))
+        client.dispatchWorkflow(repo, "build.yml", "dev")
+        assertEquals("POST", t.requests.last().method)
+        assertTrue(t.requests.last().url.endsWith("/actions/workflows/build.yml/dispatches"))
     }
 
     @Test fun dotPathSegmentsCannotEscapeSelectedRepository() {
@@ -87,15 +87,15 @@ class GitHubClientTest {
     }
 
     @Test fun workflowDispatchUsesFrozenApprovedInputsAndJsonContentType() {
-        val t = FakeTransport(response(204))
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"), response(204))
         val inputs = mutableMapOf("mode" to "approved")
         val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t, GitHubApprovalGate { action ->
             assertEquals(mapOf("mode" to "approved"), (action as ApprovedMutation.DispatchWorkflow).inputs)
             inputs["mode"] = "denied"
             true
         })
-        client.dispatchWorkflow(RepoRef("owner", "repo"), "build.yml", "main", inputs)
-        val sent = t.requests.single()
+        client.dispatchWorkflow(RepoRef("owner", "repo"), "build.yml", "dev", inputs)
+        val sent = t.requests.last()
         assertTrue(sent.body!!.toString(Charsets.UTF_8).contains("approved"))
         assertFalse(sent.body!!.toString(Charsets.UTF_8).contains("denied"))
         assertEquals("application/json; charset=utf-8", sent.headers["Content-Type"])
@@ -108,5 +108,45 @@ class GitHubClientTest {
         assertFalse(response.toString().contains("private"))
         val action = ApprovedMutation.DispatchWorkflow(RepoRef("owner", "repo"), "build.yml", "main", mapOf("value" to "private-input"))
         assertFalse(action.toString().contains("private-input"))
+    }
+
+    @Test fun commitPreviewBindsShaAndBranchAndConsumesOnlyOnce() {
+        val hash = "a".repeat(40)
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"),
+            response(200, "{\"type\":\"file\",\"encoding\":\"base64\",\"path\":\"test.txt\",\"sha\":\"$hash\",\"content\":\"b2xk\"}"),
+            response(200, "{\"default_branch\":\"main\"}"), response(200, "{\"commit\":{\"sha\":\"new-sha\"}}"))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
+        val prep = client.prepareCommit(RepoRef("owner","repo"), "dev", "test.txt", "new", "Update")
+        assertEquals("old", prep.oldContent)
+        assertEquals(hash, prep.baseSha)
+        assertEquals("new-sha", client.executeApproved(prep.token).commitSha)
+        assertEquals("PUT", t.requests.last().method)
+        val body = t.requests.last().body!!.toString(Charsets.UTF_8)
+        assertTrue(body.contains(hash)); assertTrue(body.contains("dev"))
+        try { client.executeApproved(prep.token); fail("Reused approval") } catch (_: IllegalStateException) {}
+        assertEquals(4, t.requests.size)
+    }
+
+    @Test fun commitConflictNeverRetriesOrChangesBranch() {
+        val hash = "a".repeat(40)
+        val t = FakeTransport(response(200, "{\"default_branch\":\"main\"}"),
+            response(200, "{\"type\":\"file\",\"encoding\":\"base64\",\"path\":\"test.txt\",\"sha\":\"$hash\",\"content\":\"b2xk\"}"),
+            response(200, "{\"default_branch\":\"main\"}"), response(409))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
+        val prep = client.prepareCommit(RepoRef("owner","repo"), "dev", "test.txt", "new", "Update")
+        try { client.executeApproved(prep.token); fail("Conflict accepted") } catch (_: IllegalStateException) {}
+        try { client.executeApproved(prep.token); fail("Reused approval") } catch (_: IllegalStateException) {}
+        assertEquals(1, t.requests.count { it.method == "PUT" })
+    }
+
+    @Test fun rejectsDefaultBranchAndArtifactFromOtherRun() {
+        val t = FakeTransport(response(200, "{\"default_branch\":\"trunk\"}"),
+            response(200, "{\"artifacts\": [{\"id\": 8, \"name\":\"build\", \"size_in_bytes\": 123, \"expired\":false}]}"))
+        val client = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
+        val repo = RepoRef("owner","repo")
+        try { client.prepareCommit(repo, "trunk", "test.txt", "new", "Update"); fail("Default accepted") } catch (_: IllegalArgumentException) {}
+        try { client.downloadRunArtifact(repo, 42, 9); fail("Artifact accepted") } catch (_: IllegalArgumentException) {}
+        assertTrue(t.requests.last().url.contains("/actions/runs/42/artifacts"))
+        assertTrue(t.requests.none { it.url.endsWith("/zip") })
     }
 }

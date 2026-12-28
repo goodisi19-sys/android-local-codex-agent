@@ -10,6 +10,11 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Collections
+import java.util.UUID
+import java.nio.ByteBuffer
+import java.io.File
+import java.io.OutputStream
+import java.nio.charset.CodingErrorAction
 
 /** Repository-scoped GitHub REST API v3 client. Never logs request headers or bodies. */
 class GitHubClient(
@@ -17,6 +22,78 @@ class GitHubClient(
     private val transport: GitHubTransport = UrlConnectionTransport(),
     private val approvals: GitHubApprovalGate = DenyWritesByDefault,
 ) {
+    private val pending = mutableMapOf<String, Pair<Long, GitHubMutationPreview>>()
+
+    /** Reads current repository/file state and creates an immutable review, not a mutation. */
+    fun prepareCommit(repo: RepoRef, branch: String, path: String, content: String, message: String): GitHubMutationPreview.Commit {
+        validateRepo(repo); validatePath(path); requireDevBranch(repo, branch)
+        require(content.isNotEmpty() && content.length <= 8000 && !content.contains('\u0000')) { "Content is empty or exceeds review limit" }
+        require(message.isNotBlank() && message.length <= 300 && message.none { it.isISOControl() }) { "Invalid commit message" }
+        val url = repoPath(repo, "/contents/${encodedPath(path)}?ref=${encQuery(branch)}")
+        val response = request("GET", url, null, expected = setOf(200, 404))
+        val current = if (response.status == 404) null else decodeFile(Json.parse(response.body.toString(Charsets.UTF_8)))
+        val old = current?.let { StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(it.bytes)).toString() }
+        require(old == null || (old.length <= 8000 && !old.contains('\u0000'))) { "Existing file cannot be fully reviewed" }
+        require(old != content) { "No changes" }
+        require(current == null || current.path == path) { "Unexpected returned file path" }
+        require(content.toByteArray(Charsets.UTF_8).toString(Charsets.UTF_8) == content) { "Content is not valid UTF-8" }
+        current?.let { require(it.sha.matches(Regex("[0-9a-f]{40}"))) { "Invalid GitHub file SHA" } }
+        return issue(GitHubMutationPreview.Commit(UUID.randomUUID().toString(), repo, branch, path, current?.sha, old, content, message))
+    }
+
+    /** Preview branch creation pinned to the current source commit SHA. */
+    fun prepareBranch(repo: RepoRef, branch: String, fromBranch: String): GitHubMutationPreview.Branch {
+        validateRepo(repo); requireDevBranch(repo, branch); validateBranch(fromBranch)
+        val sha = branchSha(repo, fromBranch)
+        return issue(GitHubMutationPreview.Branch(UUID.randomUUID().toString(), repo, branch, fromBranch, sha))
+    }
+
+    fun prepareDispatch(repo: RepoRef, workflow: String, branch: String, inputs: Map<String, String> = emptyMap()): GitHubMutationPreview.Dispatch {
+        validateRepo(repo); requireDevBranch(repo, branch); validateWorkflow(workflow)
+        val frozen = freezeInputs(inputs)
+        return issue(GitHubMutationPreview.Dispatch(UUID.randomUUID().toString(), repo, branch, workflow, frozen, branchSha(repo, branch)))
+    }
+
+    /** Host calls only after the user explicitly accepts the displayed preview. Token is consumed once. */
+    fun executeApproved(token: String): GitHubMutationResult {
+        val preview = synchronized(pending) { pending.remove(token) }?.takeIf { System.nanoTime() - it.first <= 300_000_000_000L }?.second
+            ?: error("Review expired or already used")
+        requireDevBranch(preview.repo, preview.branch)
+        return when (preview) {
+            is GitHubMutationPreview.Commit -> {
+                val fields = linkedMapOf<String, JsonValue>("message" to Json.str(preview.message), "branch" to Json.str(preview.branch), "content" to Json.str(java.util.Base64.getEncoder().encodeToString(preview.content.toByteArray(Charsets.UTF_8))))
+                preview.baseSha?.let { fields["sha"] = Json.str(it) }
+                val result = request("PUT", repoPath(preview.repo, "/contents/${encodedPath(preview.path)}"), Json.stringify(JsonValue.Obj(fields)).toByteArray(Charsets.UTF_8), setOf(200,201,409,422))
+                check(result.status in setOf(200,201)) { "GitHub edit conflict or rejected request; obtain a fresh preview" }
+                val sha = Json.parse(result.body.toString(Charsets.UTF_8)).asObject().getValue("commit").asObject().requiredString("sha")
+                GitHubMutationResult("commit", sha)
+            }
+            is GitHubMutationPreview.Branch -> {
+                postJson(repoPath(preview.repo, "/git/refs"), Json.obj("ref" to Json.str("refs/heads/${preview.branch}"), "sha" to Json.str(preview.baseSha)))
+                GitHubMutationResult("branch", preview.baseSha)
+            }
+            is GitHubMutationPreview.Dispatch -> {
+                check(branchSha(preview.repo, preview.branch) == preview.baseSha) { "Branch changed; obtain a fresh preview" }
+                sendDispatch(preview.repo, preview.workflow, preview.branch, preview.inputs)
+                GitHubMutationResult("dispatch", null)
+            }
+        }
+    }
+
+    fun rejectPreview(token: String) { synchronized(pending) { pending.remove(token) } }
+    private fun <T : GitHubMutationPreview> issue(preview: T): T {
+        synchronized(pending) { pending.clear(); pending[preview.token] = System.nanoTime() to preview }
+        return preview
+    }
+    private fun requireDevBranch(repo: RepoRef, branch: String) {
+        validateBranch(branch)
+        require(branch.lowercase() !in setOf("main", "master")) { "Protected branch" }
+        val default = getJson(repoPath(repo, "")).asObject().requiredString("default_branch")
+        require(branch != default) { "Default branch is protected" }
+    }
+    private fun branchSha(repo: RepoRef, branch: String): String =
+        getJson(repoPath(repo, "/git/ref/heads/${encPath(branch)}")).asObject().getValue("object").asObject().requiredString("sha").also { require(it.matches(Regex("[0-9a-f]{40}"))) { "Invalid GitHub branch SHA" } }
+
     fun identity(): GitHubUser = getJson("/user").let { j ->
         val o = j.asObject(); GitHubUser(o.requiredString("login"), o.requiredLong("id"), o.optionalString("name"))
     }
@@ -30,6 +107,7 @@ class GitHubClient(
     /** Create a branch in the explicitly selected repository. Requires one-use exact approval. */
     fun createBranch(repo: RepoRef, newBranch: String, fromBranch: String): Unit {
         validateRepo(repo); validateBranch(newBranch); validateBranch(fromBranch)
+        require(newBranch.lowercase() !in setOf("main", "master"))
         approve(ApprovedMutation.CreateBranch(repo, newBranch, fromBranch))
         val base = getJson(repoPath(repo, "/git/ref/heads/${encPath(fromBranch)}"))
         val sha = base.asObject().getValue("object").asObject().requiredString("sha")
@@ -37,10 +115,13 @@ class GitHubClient(
     }
 
     fun file(repo: RepoRef, path: String, ref: String? = null): GitHubFile {
-        validateRepo(repo); require(path.isNotBlank() && !path.startsWith('/') && path.split('/').none { it == ".." || it == "." || it.isEmpty() || it.any { c -> c.isISOControl() || c == '\\' } }) { "Invalid repository path" }
+        validateRepo(repo); validatePath(path)
         ref?.let(::validateBranch)
         val suffix = ref?.let { "?ref=${encQuery(it)}" } ?: ""
-        val o = getJson(repoPath(repo, "/contents/${path.split('/').joinToString("/") { encPath(it) }}$suffix")).asObject()
+        return decodeFile(getJson(repoPath(repo, "/contents/${encodedPath(path)}$suffix")))
+    }
+    private fun decodeFile(value: JsonValue): GitHubFile {
+        val o = value.asObject()
         require(o.optionalString("type") == "file") { "Requested path is not a file" }
         require(o.optionalString("encoding") == "base64") { "Unsupported content encoding" }
         val encoded = o.requiredString("content").filterNot(Char::isWhitespace)
@@ -58,13 +139,65 @@ class GitHubClient(
 
     /** Workflow dispatch is a write and requires a one-use approval bound to this exact operation. */
     fun dispatchWorkflow(repo: RepoRef, workflowFile: String, ref: String, inputs: Map<String, String> = emptyMap()) {
-        validateRepo(repo); require(workflowFile !in setOf(".", "..") && workflowFile.matches(Regex("[A-Za-z0-9_.-]{1,120}"))) { "Invalid workflow filename" }; validateBranch(ref)
-        val frozen = Collections.unmodifiableMap(inputs.toSortedMap())
-        require(frozen.size <= 20 && frozen.all { it.key.matches(Regex("[A-Za-z_][A-Za-z0-9_-]{0,49}")) && it.value.length <= 500 }) { "Invalid workflow inputs" }
+        validateRepo(repo); validateWorkflow(workflowFile); validateBranch(ref)
+        val frozen = freezeInputs(inputs)
         approve(ApprovedMutation.DispatchWorkflow(repo, workflowFile, ref, frozen))
+        requireDevBranch(repo, ref)
+        sendDispatch(repo, workflowFile, ref, frozen)
+    }
+    private fun sendDispatch(repo: RepoRef, workflowFile: String, ref: String, frozen: Map<String,String>) {
         val fields = linkedMapOf<String, JsonValue>("ref" to Json.str(ref))
         if (frozen.isNotEmpty()) fields["inputs"] = JsonValue.Obj(frozen.mapValues { Json.str(it.value) })
         postJson(repoPath(repo, "/actions/workflows/${encPath(workflowFile)}/dispatches"), JsonValue.Obj(fields), expected = setOf(204))
+    }
+
+    fun artifacts(repo: RepoRef, runId: Long, page: Int = 1, perPage: Int = 50): List<WorkflowArtifact> {
+        validateRepo(repo); require(runId > 0 && page in 1..10000 && perPage in 1..100)
+        val values = getJson(repoPath(repo, "/actions/runs/$runId/artifacts?per_page=$perPage&page=$page")).asObject()["artifacts"] as? JsonValue.Arr ?: error("Unexpected GitHub response")
+        return values.values.map {
+            val a = it.asObject()
+            WorkflowArtifact(repo, runId, a.requiredLong("id"), a.requiredString("name"), a.requiredLong("size_in_bytes"), a.optionalBool("expired") ?: true)
+        }
+    }
+
+    fun downloadRunArtifact(repo: RepoRef, runId: Long, artifactId: Long, maxBytes: Int = DEFAULT_ARTIFACT_LIMIT): ByteArray {
+        requireRunArtifact(repo, runId, artifactId, maxBytes)
+        return downloadArtifact(repo, artifactId, maxBytes)
+    }
+
+    /** Stream to a new file under the host's app-private directory. Never unzip or open it automatically. */
+    fun downloadRunArtifactToFile(repo: RepoRef, runId: Long, artifactId: Long, privateDirectory: File, target: File, maxBytes: Int = MAX_ARTIFACT_LIMIT): File {
+        requireRunArtifact(repo, runId, artifactId, maxBytes)
+        val root = privateDirectory.canonicalFile
+        val output = target.canonicalFile
+        require(root.isDirectory && output.path.startsWith(root.path + File.separator) && !output.exists() && output.parentFile?.isDirectory == true) { "Artifact destination must be a new app-private file" }
+        val path = repoPath(repo, "/actions/artifacts/$artifactId/zip")
+        val response = request("GET", path, null, expected = (200..299).toSet() + REDIRECT_CODES)
+        val temp = File.createTempFile("artifact-", ".part", output.parentFile)
+        try {
+            temp.outputStream().use { out ->
+                if (response.status in 200..299) out.write(bounded(response.body, maxBytes))
+                else {
+                    val destination = validateDownloadUrl(URL(API_BASE + path), response.header("Location") ?: error("Missing redirect"))
+                    val req = GitHubRequest("GET", destination.toString(), emptyMap(), null, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, maxBytes)
+                    transport.download(req, out)
+                }
+            }
+            require(temp.length() <= maxBytes && temp.length() > 0) { "Invalid artifact size" }
+            java.nio.file.Files.move(temp.toPath(), output.toPath())
+            return output
+        } finally { temp.delete() }
+    }
+
+    private fun requireRunArtifact(repo: RepoRef, runId: Long, artifactId: Long, maxBytes: Int) {
+        require(artifactId > 0 && maxBytes in 1..MAX_ARTIFACT_LIMIT)
+        var found: WorkflowArtifact? = null
+        for (page in 1..20) {
+            val rows = artifacts(repo, runId, page, 100)
+            found = rows.firstOrNull { it.id == artifactId }
+            if (found != null || rows.size < 100) break
+        }
+        require(found != null && !found.expired && found.sizeBytes in 0..maxBytes.toLong()) { "Artifact not available for selected run" }
     }
 
     /** Downloads an Actions artifact by ID. Redirect destinations are allow-listed and never receive the PAT. */
@@ -100,6 +233,20 @@ class GitHubClient(
     private fun repoPath(repo: RepoRef, suffix: String) = "/repos/${encPath(repo.owner)}/${encPath(repo.name)}$suffix"
     private fun validateRepo(repo: RepoRef) { require(repo.owner.matches(NAME) && repo.name.matches(REPO_NAME) && repo.name !in setOf(".", "..")) { "Invalid repository selection" } }
 
+    private fun validatePath(path: String) {
+        require(path.isNotBlank() && path.length <= 1024 && !path.startsWith('/') &&
+            path.split('/').none { it == "." || it == ".." || it.isEmpty() || it.any { c -> c.isISOControl() || c == '\\' } }) { "Invalid repository path" }
+    }
+    private fun encodedPath(path: String) = path.split('/').joinToString("/") { encPath(it) }
+    private fun validateWorkflow(workflow: String) {
+        require(workflow !in setOf(".", "..") && workflow.matches(Regex("[A-Za-z0-9_.-]{1,120}"))) { "Invalid workflow filename" }
+    }
+    private fun freezeInputs(inputs: Map<String,String>): Map<String,String> {
+        val frozen = Collections.unmodifiableMap(inputs.toSortedMap())
+        require(frozen.size <= 20 && frozen.all { it.key.matches(Regex("[A-Za-z_][A-Za-z0-9_-]{0,49}")) && it.value.length <= 500 }) { "Invalid workflow inputs" }
+        return frozen
+    }
+
     companion object {
         private const val API_BASE = "https://api.github.com"
         private const val API_VERSION = "2022-11-28"
@@ -132,6 +279,23 @@ private fun Map<String, JsonValue>.optionalString(key: String) = (this[key] as? 
 private fun Map<String, JsonValue>.optionalBool(key: String) = (this[key] as? JsonValue.Bool)?.value
 private fun Map<String, JsonValue>.requiredLong(key: String) = ((this[key] as? JsonValue.Num)?.value ?: error("Missing numeric field $key")).toLong()
 
+sealed interface GitHubMutationPreview {
+    val token: String
+    val repo: RepoRef
+    val branch: String
+    data class Commit(override val token: String, override val repo: RepoRef, override val branch: String, val path: String, val baseSha: String?, val oldContent: String?, val content: String, val message: String) : GitHubMutationPreview {
+        override fun toString() = "CommitPreview(repo=$repo, branch=$branch, contents=[redacted])"
+    }
+    data class Branch(override val token: String, override val repo: RepoRef, override val branch: String, val fromBranch: String, val baseSha: String) : GitHubMutationPreview {
+        override fun toString() = "BranchPreview(repo=$repo, branch=$branch)"
+    }
+    data class Dispatch(override val token: String, override val repo: RepoRef, override val branch: String, val workflow: String, val inputs: Map<String,String>, val baseSha: String) : GitHubMutationPreview {
+        override fun toString() = "DispatchPreview(repo=$repo, branch=$branch, inputs=[redacted])"
+    }
+}
+data class GitHubMutationResult(val operation: String, val commitSha: String?)
+data class WorkflowArtifact(val repo: RepoRef, val runId: Long, val id: Long, val name: String, val sizeBytes: Long, val expired: Boolean)
+
 data class RepoRef(val owner: String, val name: String)
 data class GitHubUser(val login: String, val id: Long, val name: String?)
 data class GitHubRepo(val owner: String, val name: String, val fullName: String, val defaultBranch: String, val isPrivate: Boolean)
@@ -147,10 +311,36 @@ fun interface GitHubApprovalGate { /** Consume a single-use approval for the exa
 object DenyWritesByDefault : GitHubApprovalGate { override fun consume(action: ApprovedMutation) = false }
 data class GitHubRequest(val method: String, val url: String, val headers: Map<String, String>, val body: ByteArray?, val connectTimeoutMs: Int, val readTimeoutMs: Int, val maxResponseBytes: Int) { override fun toString() = "GitHubRequest(method=$method, URL/headers/body=[redacted])" }
 data class GitHubResponse(val status: Int, val headers: Map<String, List<String>>, val body: ByteArray) { fun header(name: String): String? = headers.entries.firstOrNull { it.key.equals(name, true) }?.value?.firstOrNull(); override fun toString() = "GitHubResponse(status=$status, headers/body=[redacted])" }
-fun interface GitHubTransport { fun execute(request: GitHubRequest): GitHubResponse }
+fun interface GitHubTransport {
+    fun execute(request: GitHubRequest): GitHubResponse
+    fun download(request: GitHubRequest, output: OutputStream) {
+        val response = execute(request)
+        require(response.status in 200..299 && response.body.size <= request.maxResponseBytes) { "Download failed" }
+        output.write(response.body)
+    }
+}
 
 /** HTTPS-only transport. Redirects are deliberately disabled; artifact redirects are validated by client first. */
 class UrlConnectionTransport : GitHubTransport {
+    override fun download(request: GitHubRequest, output: OutputStream) {
+        val url = URL(request.url)
+        require(url.protocol == "https" && url.userInfo == null && url.port in setOf(-1,443) && request.headers.isEmpty() && request.method == "GET") { "Unsafe artifact request" }
+        val c = (url.openConnection() as HttpURLConnection).apply { instanceFollowRedirects = false; connectTimeout = request.connectTimeoutMs; readTimeout = request.readTimeoutMs }
+        try {
+            require(c.responseCode in 200..299) { "Artifact download failed" }
+            c.inputStream.use { stream ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = stream.read(buffer); if (n < 0) break
+                    total += n
+                    require(total <= request.maxResponseBytes) { "Artifact exceeds limit" }
+                    output.write(buffer,0,n)
+                }
+            }
+        } finally { c.disconnect() }
+    }
+
     override fun execute(request: GitHubRequest): GitHubResponse {
         val url = URL(request.url); require(url.protocol == "https" && url.host.isNotBlank() && url.userInfo == null) { "HTTPS required" }
         val c = (url.openConnection() as HttpURLConnection).apply { instanceFollowRedirects = false; connectTimeout = request.connectTimeoutMs; readTimeout = request.readTimeoutMs; requestMethod = request.method; doInput = true }

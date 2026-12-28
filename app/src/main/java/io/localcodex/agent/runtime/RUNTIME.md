@@ -6,3 +6,23 @@
 - `ModelStore(File(context.filesDir,"models"))`; user explicitly starts `download(ModelCatalog.qwen15b, progress)` on an IO worker. A partial download is removed on failure; file accepted only after precise length and SHA-256 validation. No auth tokens or paid API usage.
 - `EmbeddedGenieX.open(context, store)` on an IO worker returns a real `ChatClient` adapter for the core agent. It builds native model context, applies the model's real chat template, and collects output tokens. Call `close()` when replacing or disposing the model. Never report success until the native SDK returns a completed non-empty output.
 - These are verified API references, not runtime performance measurements. APK build, installation, and physical inference are distinct acceptance gates.
+
+## CPU/GPU and model selection
+
+- The second catalog model is the exact previously tested Qwen3-4B-Instruct-2507 Q3_K_S (1,886,997,600 bytes), downloaded from the original quantizer's immutable revision: https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/raw/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q3_K_S.gguf . Its SHA-256 exactly matches the user's recorded phone diagnostic. It does not imply this app version has been tested on the phone.
+- `EmbeddedGenieX.open(context, store, ModelCatalog.qwen4b, ComputeBackend.GPU)` requests OpenCL offload, while `ComputeBackend.CPU` explicitly requests CPU. Only one active model/context is allowed process-wide; close it before switching. Context is capped at 2048 tokens. RAM check is an estimate (weight bytes + 768 MiB + Android low-memory threshold); it cannot guarantee allocation or sustained temperature.
+- `embedded.benchmark(context, cancelled)` measures three fixed synthetic instruction/output tests and returns case correctness, end-to-end latency, first-token latency, model load time, available RAM, and an `outcome()` suitable for the existing ModelRouter. It deliberately leaves acceleratorProven false: successful GPU-requested output is not proof of actual offload. Keep benchmarks sequential.
+- `ModelStore.verifiedModel(spec, cancelled)` has cancellation checks while hashing. `download(spec, cancelled, onProgress)` has cancellation throughout and cleans partial files; redirect destinations are restricted to Hugging Face HTTPS hosts, with exact size/hash validation before atomic installation.
+- MiniCPM5-2B dense Q4_K_M does exist (1,561,318,368 bytes, official GGUF metadata at https://huggingface.co/api/models/openbmb/MiniCPM5-2B-GGUF?blobs=true ). The publisher supports current llama.cpp but we have not established compatibility with the pinned GenieX build; not included in the active catalog. The optimized 15B-A2.5B Q3_gud-LCO GGUF requires the separate llama.cpp-omni runtime, not stock llama.cpp, as documented at https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF . No large experimental download is justified before compatibility and free memory are established.
+
+## Experimental download-only catalog
+
+The metadata was retrieved from the publisher's Hugging Face model API (`?blobs=true`); URLs pin immutable commit IDs, and each binary asset has its own exact byte length and SHA-256. No heavy model weights were fetched or loaded during development. All new entries have `canLoad=false`, enforced before runtime initialization.
+
+| Catalog entry | Publisher and revision | Bytes | Status |
+| --- | --- | ---: | --- |
+| MiniCPM5 15B/A2.5B Q4_K_M | openbmb/MiniCPM5-15B-A2.5B-GGUF, b88a7997e986940c7c55bb6f584ff73d2322ae66 | 9,115,883,936 | Single GGUF, stock runtime format, pinned GenieX compatibility unverified |
+| Qwen4 35B/A3B Q2_K | ggml-org/Qwen4-35B-A3B-GGUF, 3491e7cd686ae33d406931faf76db98fc6cb9c06 | 27,864,673,920 | Three text weight shards; no vision projector; no inference support established |
+| Qwen3-VL 4B Q4_K_M | Qwen/Qwen3-VL-4B-Instruct-GGUF, 1cd86afb9a95c410a6038ab3b40d8b578c892266 | 2,951,255,968 | Text GGUF + Q8_0 projector downloaded together; vision inference unavailable |
+
+All publisher model cards identify Apache-2.0. Use `ModelCatalog.models` dynamically. Display `label`, `totalBytes` (not the first asset's `expectedBytes`), `compatibility`, `reason`, `license` and offer the download only on explicit user action. Disable Load if `canLoad` is false. `ModelStore.verifiedModel` returns the primary file only when every required asset verifies, and `download` aggregates progress across all assets, with free-space checks before starting. Verified complete shards survive cancellation; incomplete temporary files are removed. UI should make clear verified download is not working inference.

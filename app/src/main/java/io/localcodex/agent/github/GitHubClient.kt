@@ -536,7 +536,7 @@ class GitHubClient(
     private fun request(method: String, path: String, body: ByteArray?, expected: Set<Int> = (200..299).toSet(), responseLimit: Int = MAX_API_BYTES): GitHubResponse {
         require(path.startsWith('/') && !path.startsWith("//"))
         val token = tokens.token() ?: error("GitHub token is not configured")
-        require(token.length in 20..512 && token.matches(Regex("[A-Za-z0-9_]+"))) { "Invalid GitHub token" }
+        GitHubTokenFormat.requireSafe(token)
         val headers = mutableMapOf("Accept" to "application/vnd.github+json", "X-GitHub-Api-Version" to API_VERSION, "Authorization" to "Bearer $token", "User-Agent" to "LocalCodex-Android")
         if (body != null) headers["Content-Type"] = "application/json; charset=utf-8"
         val response = transport.execute(GitHubRequest(method, API_BASE + path, headers, body, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS, responseLimit))

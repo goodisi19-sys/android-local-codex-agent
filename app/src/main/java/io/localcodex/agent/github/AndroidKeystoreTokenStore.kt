@@ -19,12 +19,12 @@ class AndroidKeystoreTokenStore(context: Context) : GitHubTokenProvider {
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, Base64.decode(iv, Base64.NO_WRAP)))
-            String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), Charsets.UTF_8)
+            String(cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)), Charsets.UTF_8).takeIf(GitHubTokenFormat::isTransportSafe)
         } catch (_: Exception) { null }
     }
 
     @Synchronized fun save(token: String) {
-        require(token.length in 20..512 && token.matches(Regex("[A-Za-z0-9_]+"))) { "Invalid GitHub token" }
+        GitHubTokenFormat.requireSafe(token)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key())
         val ciphertext = cipher.doFinal(token.toByteArray(Charsets.UTF_8))

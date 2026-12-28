@@ -723,7 +723,7 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                 Button(
                     onClick = {
                         // Clear before handing the credential to the host, even if connection fails.
-                        val credential = tokenDraft.trim()
+                        val credential = tokenDraft
                         tokenDraft = ""
                         actions.onGitHubConnect(credential)
                     },

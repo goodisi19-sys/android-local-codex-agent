@@ -167,7 +167,7 @@ object LiveGitHubClient {
             val path="experiments/ci-sandbox/live-$runId.txt"
             val content="Isolated Local Codex CI fixture for run $runId.\n"
             val token=env("LOCAL_CODEX_CI_TOKEN")
-            require(token.length in 20..512)
+            GitHubTokenFormat.requireSafe(token)
             val transport=SandboxTransport(token,branch,base,path,content,write)
             val client=GitHubClient(GitHubTokenProvider{token},transport)
             if(write){

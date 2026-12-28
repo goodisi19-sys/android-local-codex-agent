@@ -1,0 +1,121 @@
+name: Packaged Android CPU worker Qwen4B experiment
+on:
+  workflow_dispatch:
+  push:
+    branches: ['dev/omni-qwen-android/**']
+permissions:
+  contents: read
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [x86_64, arm64-v8a]
+    env:
+      TEST_ABI: ${{ matrix.abi }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Install official NDK and CMake
+        run: |
+          set -euxo pipefail
+          evidence="$RUNNER_TEMP/omni-qwen-evidence"
+          mkdir -p "$evidence"
+          manager="$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+          "$manager" --sdk_root="$ANDROID_HOME" 'ndk;27.0.12077973' 'cmake;3.22.1' 'platforms;android-35' 'build-tools;35.0.0' 'platform-tools'
+      - name: Build exact Qwen-capable test-only Android worker
+        run: |
+          set -euxo pipefail
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.0.12077973"
+          export CMAKE_ROOT="$ANDROID_HOME/cmake/3.22.1"
+          export OMNI_SOURCE="$RUNNER_TEMP/pinned-omni-source"
+          export OMNI_BUILD="$RUNNER_TEMP/qwen-worker-build"
+          export EXPERIMENT_SOURCE="$RUNNER_TEMP/qwen-worker-source"
+          BUILD_JOBS=2 bash experiments/omni-qwen-android/build-probe.sh 2>&1 | tee "$RUNNER_TEMP/omni-qwen-evidence/build.txt"
+          sha256sum "$OMNI_BUILD/liblocalcodex_omni_worker.so" > "$RUNNER_TEMP/omni-qwen-evidence/worker.sha256"
+          readelf -h -l "$OMNI_BUILD/liblocalcodex_omni_worker.so" > "$RUNNER_TEMP/omni-qwen-evidence/elf.txt"
+      - name: Install x86 Android emulator
+        if: matrix.abi == 'x86_64'
+        run: |
+          set -euxo pipefail
+          test -c /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          manager="$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+          "$manager" --sdk_root="$ANDROID_HOME" 'emulator' 'system-images;android-35;google_apis;x86_64'
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/omni-qwen-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo no | "$(dirname "$manager")/avdmanager" create avd --force -n omni-qwen -p "$ANDROID_AVD_HOME/omni-qwen.avd" -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+      - name: Package native executable in actual isolated Android APK
+        if: matrix.abi == 'x86_64'
+        run: |
+          set -euxo pipefail
+          mkdir -p app/src/main/jniLibs/x86_64
+          cp "$RUNNER_TEMP/qwen-worker-build/liblocalcodex_omni_worker.so" app/src/main/jniLibs/x86_64/
+          gradle --no-daemon -PemulatorSmoke=true :app:assembleDebug :app:assembleDebugAndroidTest
+          app="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          test -f "$app"
+          unzip -Z1 "$app" > "$RUNNER_TEMP/omni-qwen-evidence/apk-files.txt"
+          grep -Fx lib/x86_64/liblocalcodex_omni_worker.so "$RUNNER_TEMP/omni-qwen-evidence/apk-files.txt"
+          unzip -p "$app" lib/x86_64/liblocalcodex_omni_worker.so > "$RUNNER_TEMP/worker-from-apk.so"
+          cmp "$RUNNER_TEMP/worker-from-apk.so" "$RUNNER_TEMP/qwen-worker-build/liblocalcodex_omni_worker.so"
+          rm "$RUNNER_TEMP/worker-from-apk.so"
+          sha256sum "$app" > "$RUNNER_TEMP/omni-qwen-evidence/apk.sha256"
+      - name: Start actual Android and require packaged executable probe before weights
+        if: matrix.abi == 'x86_64'
+        run: |
+          set -euxo pipefail
+          nohup "$ANDROID_HOME/emulator/emulator" -avd omni-qwen -memory 6144 -cores 4 -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none > "$RUNNER_TEMP/omni-qwen-evidence/emulator.log" 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          app="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          test_apk="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' -print -quit)"
+          adb install --abi x86_64 -r "$app"
+          adb install -r "$test_apk"
+          adb shell dumpsys package io.localcodex.agent.smoke | tr -d '\r' > "$RUNNER_TEMP/omni-qwen-evidence/package-abi.txt"
+          grep -Eq '^ +primaryCpuAbi=x86_64$' "$RUNNER_TEMP/omni-qwen-evidence/package-abi.txt"
+          adb shell am instrument -w -r -e omniQwenExperiment true -e class io.localcodex.agent.OmniQwenAndroidExperimentTest#packageProbe io.localcodex.agent.smoke.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/omni-qwen-evidence/probe.txt"
+          grep -Eq '^OK \(1 test\)' "$RUNNER_TEMP/omni-qwen-evidence/probe.txt"
+      - name: Download exact Qwen3 4B only after executable probes
+        if: matrix.abi == 'x86_64'
+        run: |
+          set -euxo pipefail
+          model="$RUNNER_TEMP/Qwen3-4B-Instruct-2507-Q3_K_S.gguf"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 900 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q3_K_S.gguf' -o "$model"
+          test "$(stat -c %s "$model")" = 1886997600
+          echo "0ce20058cc0ed6b6c9213bb383589327e458c12ffce0842fc96867042d669c75  $model" | sha256sum -c
+          adb shell run-as io.localcodex.agent.smoke mkdir -p files/models
+          adb shell -T "run-as io.localcodex.agent.smoke sh -c 'cat > files/models/Qwen3-4B-Instruct-2507-Q3_K_S.gguf'" < "$model"
+          rm "$model"
+      - name: Native Android CPU inference with no host server
+        if: matrix.abi == 'x86_64'
+        run: |
+          set -euxo pipefail
+          adb shell svc wifi disable
+          adb shell svc data disable
+          adb shell cat /proc/meminfo > "$RUNNER_TEMP/omni-qwen-evidence/guest-memory.txt"
+          adb shell am instrument -w -r -e omniQwenExperiment true -e class io.localcodex.agent.OmniQwenAndroidExperimentTest#realQwen4b io.localcodex.agent.smoke.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/omni-qwen-evidence/inference.txt"
+          grep -Eq '^OK \(1 test\)' "$RUNNER_TEMP/omni-qwen-evidence/inference.txt"
+      - name: Save actual evidence and cleanup model
+        if: always() && matrix.abi == 'x86_64'
+        run: |
+          mkdir -p "$RUNNER_TEMP/omni-qwen-evidence"
+          adb logcat -d -s OmniQwenExperiment:I AndroidRuntime:E libc:E > "$RUNNER_TEMP/omni-qwen-evidence/native-logcat.txt" || true
+          adb shell run-as io.localcodex.agent.smoke rm -f files/models/Qwen3-4B-Instruct-2507-Q3_K_S.gguf || true
+          rm -f "$RUNNER_TEMP/Qwen3-4B-Instruct-2507-Q3_K_S.gguf"
+          adb emu kill || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: omni-qwen-android-${{ matrix.abi }}-evidence
+          path: ${{ runner.temp }}/omni-qwen-evidence/
+          retention-days: 7

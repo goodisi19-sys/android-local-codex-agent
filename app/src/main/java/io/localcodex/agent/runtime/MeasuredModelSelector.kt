@@ -30,7 +30,7 @@ data class MeasuredRouteEvidence(
 
         /** Accept measured complete and failed cases; only complete passes are eligible for routing. */
         fun from(spec: ModelSpec, measurement: BackendMeasurement, measuredAtMs: Long = System.currentTimeMillis()): MeasuredRouteEvidence? {
-            if (spec !in ModelCatalog.models || !spec.canLoad || measurement.modelId != spec.id ||
+            if (spec !in ModelCatalog.models || !spec.canLoad || measurement.requestedBackend==ComputeBackend.NPU || measurement.modelId != spec.id ||
                 measurement.modelSha256 != spec.sha256 || measurement.modelBytes != spec.totalBytes ||
                 measurement.cases.size != REQUIRED_SUITE.size || measurement.cases.map { it.name }.toSet() != REQUIRED_SUITE ||
                 measurement.contextTokens !in setOf(2048, 4096) || measurement.loadMs < 0 || measuredAtMs <= 0) return null
@@ -74,7 +74,7 @@ class MeasuredRouteStore(context: Context) {
 
     @Synchronized fun records(): List<MeasuredRouteEvidence> =
         ModelCatalog.models.filter { it.canLoad }.flatMap { spec ->
-            ComputeBackend.entries.mapNotNull { backend ->
+            ComputeBackend.entries.filter{it!=ComputeBackend.NPU}.mapNotNull { backend ->
                 val raw = prefs.getString(key(spec.id, spec.sha256, backend), null) ?: return@mapNotNull null
                 runCatching {
                     val o = JSONObject(raw)
@@ -131,7 +131,7 @@ object MeasuredModelSelector {
             .flatMap { spec -> records.filter { e ->
                 e.modelId == spec.id && e.modelSha256 == spec.sha256 && e.modelBytes == spec.totalBytes
             }.sortedByDescending { it.measuredAtMs }.distinctBy { it.requestedBackend }
-                .filter { e -> e.validated && e.contextTokens >= requestBytes + 768L }.map { e ->
+                .filter { e -> e.requestedBackend!=ComputeBackend.NPU && e.validated && e.contextTokens >= requestBytes + 768L }.map { e ->
                 RouteDecision(spec, e.requestedBackend, e, complexity, if (complexity == RequestComplexity.BASIC)
                     "Самый быстрый из проверенных вариантов по медиане тестов"
                 else "Проверенное качество; сложная задача, при равном результате предпочтение 4B")

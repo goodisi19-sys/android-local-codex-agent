@@ -135,6 +135,7 @@ data class AgentUiState(
     val modelOptions: List<AgentModelOption> = emptyList(),
     val embeddedBackend: String = "CPU",
     val benchmarking: Boolean = false,
+    val hardwareProbing:Boolean=false,
     val autoRouting: Boolean = false,
     val omniProbeStatus: String = "Отдельный runtime Omni не проверен",
     val omniProven: Boolean = false,
@@ -210,6 +211,8 @@ data class AgentScreenActions(
     val onBenchmarkEmbedded: () -> Unit = {},
     val onAutoRoutingChange: (Boolean) -> Unit = {},
     val onProbeOmni: () -> Unit = {},
+    val onHardwareProbe: () -> Unit = {},
+    val onCancelHardwareProbe: () -> Unit = {},
     val onLoadOmni: () -> Unit = {},
     val onTestOmni: () -> Unit = {},
     val onClearChat: () -> Unit = {},
@@ -511,7 +514,7 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(option.label, fontWeight = FontWeight.SemiBold)
                     Text("Размер файла: %.2f ГБ (%s байт). Потребуется соответствующее свободное место и интернет-трафик.".format(option.bytes / 1_000_000_000.0, option.bytes))
-                    Text("Только скачивание. Запуск этой модели в текущем приложении недоступен.")
+                    Text(if(option.id=="qwen3-0.6b-q4_0-npu-probe") "Только аппаратная диагностика CPU/NPU; не используется для работы агента." else "Обычный запуск этой модели в текущем приложении недоступен.")
                     option.blockedReason?.let { Text(it) }
                     if (option.source.isNotBlank()) Text(option.source, modifier = Modifier.heightIn(max = 100.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.labelSmall)
                 }
@@ -566,7 +569,7 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                                 Text(option.label, fontWeight = FontWeight.SemiBold)
                                 Text("%.2f ГБ · %s".format(option.bytes / 1_000_000_000.0, option.detail), style = MaterialTheme.typography.bodySmall)
                                 if (!option.canLoad) {
-                                    StatePill("Экспериментальная · только скачивание")
+                                    StatePill(if(option.id=="qwen3-0.6b-q4_0-npu-probe") "Диагностическая · не для чата" else "Экспериментальная · только скачивание")
                                     option.blockedReason?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                                 }
                             }
@@ -586,7 +589,7 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                             Text(engine)
                         }
                     }
-                    Text("Выбор GPU — запрос, а не подтверждение аппаратного ускорения.", style = MaterialTheme.typography.bodySmall)
+                    Text("Выбор GPU/NPU — запрос, а не подтверждение аппаратного ускорения.", style = MaterialTheme.typography.bodySmall)
                     Text(state.embeddedStatus, style = MaterialTheme.typography.bodyMedium)
                     if (state.downloadingModel) {
                         val total = state.modelTotalBytes
@@ -611,10 +614,18 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                         if (selectedOption?.canLoad == true) {
                             if (state.embeddedReady) StatePill("Выбранная модель готова к работе")
                             else Button(onClick = actions.onLoadEmbeddedModel, enabled = selectable && state.runtimeMode == AgentRuntimeMode.Embedded) { Text("Загрузить в память") }
+                        } else if(selectedOption?.id=="qwen3-0.6b-q4_0-npu-probe") {
+                            StatePill("Модель только для аппаратной проверки")
+                            Button(onClick=actions.onHardwareProbe, enabled=selectable && state.runtimeMode==AgentRuntimeMode.Embedded) {Text("Сравнить CPU и NPU")}
+                            Text("Тест не меняет основную модель и не используется автовыбором. Запуск NPU — эксперимент, а не доказанное ускорение.",style=MaterialTheme.typography.bodySmall)
                         } else {
                             StatePill(if ((omni2b || omniLco) && state.embeddedReady) "Omni · модель загружена" else if (omni2b) "Файл подтверждён · эксперимент ниже" else "Файл загружен · запуск недоступен")
                         }
                         OutlinedButton(onClick={ removeReview=selectedOption },enabled=selectable && selectedOption!=null) { Text("Удалить скачанную модель") }
+                    }
+                    if(state.hardwareProbing) {
+                        LinearProgressIndicator(modifier=Modifier.fillMaxWidth())
+                        OutlinedButton(onClick=actions.onCancelHardwareProbe){Text("Остановить аппаратную пробу")}
                     }
                     if (omni2b) {
                         Divider()

@@ -32,3 +32,7 @@ The terminal backend executes only fixed Android Toybox applets `sha256sum`, `wc
 The device page can show launchable applications available under Android's launcher intent visibility rules, not all installed packages. A user selects and opens an exact launcher component; the model cannot launch it. Revalidate the component right before launching. The separate manual screen preview remains one-time and user-triggered, rejects sensitive/password/locked screens, no background capture and no automatic model access.
 
 GitHub can read one explicitly selected workflow's push-run status for a captured development branch SHA. The response is correlated by repository, branch, SHA, event and workflow, not merely the newest build. Ambiguous/incomplete matches are not success; a changed branch invalidates current-head interpretation. No extra dispatch or automatic retry is performed. Full persistent build orchestration is a later step.
+
+### 0.12 optional NPU experiment (in verification)
+
+A small pinned diagnostic-only GGUF may be downloaded explicitly to compare CPU and requested Hexagon NPU with the same synthetic prompt. The model never enters normal chat/auto routing. Native device-selection messages, if readable from the app's own process, are reported as hints rather than proof of hardware computation. No NPU support claim until physical verification.

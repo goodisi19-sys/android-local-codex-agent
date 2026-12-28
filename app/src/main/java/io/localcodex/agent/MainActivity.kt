@@ -78,6 +78,9 @@ class MainActivity : ComponentActivity() {
         return accepted
     }
     private var downloadStop = AtomicBoolean(false)
+    private var hardwareProbeCancel = AtomicBoolean(false)
+    private val hardwareProbeRuntime=java.util.concurrent.atomic.AtomicReference<EmbeddedGenieX?>()
+
     private data class Pending(val token: String, val loop: BoundedAgentLoop, val taskId: String)
 
     private val voicePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -204,6 +207,8 @@ class MainActivity : ComponentActivity() {
                     onEmbeddedBackendChange = { name -> if(name in setOf("CPU","GPU")) changeEmbedded(state.embeddedModelId,name) },
                     onBenchmarkEmbedded = { benchmarkEmbedded() },
                     onProbeOmni = { probeOmni() },
+                    onHardwareProbe = { runHardwareProbe() },
+                    onCancelHardwareProbe = { cancelHardwareProbe() },
                     onLoadOmni = { loadOmni() },
                     onTestOmni = { testOmni() },
                     onGitHubAgentEnabled = { enabled -> if(!state.busy && !state.embeddedLoading && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
@@ -510,7 +515,7 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             val file = withContext(Dispatchers.IO) { runCatching { modelStore.verifiedModel(spec,destroying::get) }.getOrNull() }
             if(file!=null) verifiedSpecs.add(spec.id) else verifiedSpecs.remove(spec.id)
-            if(spec.id==state.embeddedModelId) state=state.copy(embeddedInstalled=file!=null,modelDownloadedBytes=if(file!=null) spec.totalBytes else 0,embeddedStatus=if(file!=null) "Вес и SHA-256 подтверждены; загрузите в память" else "Модель не установлена")
+            if(spec.id==state.embeddedModelId) state=state.copy(embeddedInstalled=file!=null,modelDownloadedBytes=if(file!=null) spec.totalBytes else 0,embeddedStatus=if(file!=null) (if(spec==ModelCatalog.npuProbe) "Диагностические веса и SHA-256 подтверждены; можно запустить сравнение" else "Вес и SHA-256 подтверждены; загрузите в память") else "Модель не установлена")
         }
     }
     private fun changeEmbedded(modelId: String, backend: String) {
@@ -523,6 +528,29 @@ class MainActivity : ComponentActivity() {
             state=state.copy(embeddedLoading=false)
             verifySelected()
         }
+    }
+    private fun runHardwareProbe() {
+        if(!omniIdle() || selectedSpec()!=ModelCatalog.npuProbe || !state.embeddedInstalled || state.embeddedReady || state.runtimeMode!=AgentRuntimeMode.Embedded) return
+        val cancel=AtomicBoolean(false);hardwareProbeCancel=cancel
+        val old=detachGenieX();val oldOmni=detachOmni()
+        state=state.copy(benchmarking=true,hardwareProbing=true,embeddedReady=false,benchmarkSummary=null,embeddedStatus="Последовательно проверяем CPU и запрошенный NPU…")
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){
+                runCatching {
+                    old?.close();oldOmni?.close()
+                    HardwareProbe.run(applicationContext,modelStore,{cancel.get()||destroying.get()}){hardwareProbeRuntime.set(it)}
+                }.getOrNull()
+            }
+            state=state.copy(benchmarking=false,hardwareProbing=false,embeddedReady=false,
+                benchmarkSummary=result?.let(HardwareProbe::report) ?: "Диагностика не завершена.",
+                embeddedStatus=if(cancel.get()) "Диагностика остановлена." else "Проба завершена; аппаратное исполнение NPU не доказано. Выберите основную модель.")
+        }
+    }
+    private fun cancelHardwareProbe() {
+        if(!state.hardwareProbing)return
+        hardwareProbeCancel.set(true)
+        state=state.copy(embeddedStatus="Остановка аппаратной пробы…")
+        uiScope.launch(Dispatchers.IO){hardwareProbeRuntime.get()?.let{runCatching{it.stopGeneration()}}}
     }
     private fun benchmarkEmbedded() {
         val model=embedded ?: return
@@ -862,10 +890,11 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         destroying.set(true)
         val oldOmni=detachOmni(); val old=detachGenieX()
-        stopped?.set(true); downloadStop.set(true)
+        stopped?.set(true); downloadStop.set(true);hardwareProbeCancel.set(true)
+        val activeProbe=hardwareProbeRuntime.get()
         pending?.let { it.loop.reject(it.token) }; githubPending?.let { githubMutations.rejectPreview(it.token) }
         uiScope.cancel()
-        Thread { runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
+        Thread { runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
         super.onDestroy()
     }
 }

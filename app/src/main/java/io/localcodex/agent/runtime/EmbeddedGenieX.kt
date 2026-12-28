@@ -22,7 +22,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.runBlocking
 import java.io.Closeable
 
-enum class ComputeBackend(val sdkAlias: String) { CPU("cpu"), GPU("gpu") }
+enum class ComputeBackend(val sdkAlias: String) { CPU("cpu"), GPU("gpu"), NPU("npu") }
 data class RuntimeMemory(val availableBytes: Long, val lowMemoryThreshold: Long, val lowMemory: Boolean)
 object RuntimeRamGuard {
     /** Conservative heuristic, not a guarantee of native allocator success. */
@@ -181,6 +181,17 @@ class EmbeddedGenieX private constructor(
             RuntimeRamGuard.read(context).availableBytes, false, contextTokens, thermalBeforeLoad, thermal(context), modelSha256, modelBytes)
     }
 
+    /** Fixed low-cost synthetic diagnostic; no ordinary chat, no tools. */
+    @Synchronized fun runHardwareProbe(): HardwareProbeSample {
+        require(modelId==ModelCatalog.npuProbe.id && requestedBackend in setOf(ComputeBackend.CPU,ComputeBackend.NPU))
+        val r=timedComplete(listOf(ChatMessage("user","Reply with exactly the number 45.")),16)
+        val profile=r.nativeProfile
+        val inferenceCompleted=profile.stopReason !in setOf("length","user") &&
+            profile.promptTokens+profile.generatedTokens<=contextTokens && r.reply.content.isNotBlank()
+        return HardwareProbeSample(requestedBackend,loadMs,r.wallMs,r.ttftMs,
+            inferenceCompleted,r.reply.content.trim()=="45",profile,r.reply.content.take(80))
+    }
+
     suspend fun stopGeneration() { llm.stopStream().getOrThrow() }
 
     @Synchronized override fun close() {
@@ -199,8 +210,10 @@ class EmbeddedGenieX private constructor(
 
         /** Only one embedded context may exist process-wide. Close before switching model/backend. */
         fun open(context: Context, store: ModelStore, spec: ModelSpec = ModelCatalog.qwen15b,
-                 backend: ComputeBackend = ComputeBackend.CPU): EmbeddedGenieX = runBlocking(Dispatchers.IO) {
-            require(spec.canLoad) { spec.reason }
+                 backend: ComputeBackend = ComputeBackend.CPU, diagnosticOnly:Boolean=false): EmbeddedGenieX = runBlocking(Dispatchers.IO) {
+            require(spec.canLoad || (diagnosticOnly && spec==ModelCatalog.npuProbe)) { spec.reason }
+            require(!diagnosticOnly || (spec==ModelCatalog.npuProbe && backend in setOf(ComputeBackend.CPU,ComputeBackend.NPU)))
+            require(backend!=ComputeBackend.NPU || diagnosticOnly) { "NPU requires explicit diagnostic mode" }
             val lease = RuntimeLease.acquire("GenieX")
             var created: LlmWrapper? = null
             var transferred = false
@@ -208,7 +221,7 @@ class EmbeddedGenieX private constructor(
                 val file = store.verifiedModel(spec) ?: error("Download and verify the model first")
                 val memory = RuntimeRamGuard.read(context)
                 check(RuntimeRamGuard.mayLoad(spec, memory)) { "Insufficient available RAM for model and safety margin" }
-                val chosenContext = RuntimeRamGuard.contextTokens(spec, memory)
+                val chosenContext = if(diagnosticOnly) 512 else RuntimeRamGuard.contextTokens(spec, memory)
                 val loadThermal = thermal(context)
                 GenieXSdk.getInstance().init(context.applicationContext)
                 val started = System.nanoTime()

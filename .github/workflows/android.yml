@@ -57,6 +57,52 @@ jobs:
           cp liblocalcodex_omni_worker.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/"
       - name: Build, test and lint
         run: gradle --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleRelease
+      # Only the verified development delivery branch publishes bounded transfer parts.
+      # This is not a release signature; the coordinator verifies and signs privately.
+      - name: Prepare bounded debug APK transfer
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev/initial'
+        run: |
+          set -euxo pipefail
+          mkdir -p "$RUNNER_TEMP/debug-transfer"
+          apk="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          test -f "$apk"
+          printf '%s  debug.apk\n' "$(sha256sum "$apk" | cut -d' ' -f1)" > "$RUNNER_TEMP/debug-transfer/apk.sha256"
+          split -n 4 -d -a 1 "$apk" "$RUNNER_TEMP/debug-transfer/part-"
+          (cd "$RUNNER_TEMP/debug-transfer" && sha256sum part-? > parts.sha256)
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev/initial'
+        with:
+          name: debug-transfer-manifest
+          path: ${{ runner.temp }}/debug-transfer/*.sha256
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev/initial'
+        with:
+          name: debug-transfer-part-0
+          path: ${{ runner.temp }}/debug-transfer/part-0
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev/initial'
+        with:
+          name: debug-transfer-part-1
+          path: ${{ runner.temp }}/debug-transfer/part-1
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev/initial'
+        with:
+          name: debug-transfer-part-2
+          path: ${{ runner.temp }}/debug-transfer/part-2
+          compression-level: 0
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev/initial'
+        with:
+          name: debug-transfer-part-3
+          path: ${{ runner.temp }}/debug-transfer/part-3
+          compression-level: 0
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         with:
           name: local-codex-apks

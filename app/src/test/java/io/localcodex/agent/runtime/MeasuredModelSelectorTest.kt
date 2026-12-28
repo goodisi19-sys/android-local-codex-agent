@@ -49,4 +49,9 @@ class MeasuredModelSelectorTest {
         val failed = measured.copy(cases = cases.map { it.copy(passed = false, nativeProfile = null) })
         assertFalse(MeasuredRouteEvidence.from(small, failed)!!.validated)
     }
+    @Test fun diagnosticModelAndRequestedNpuNeverEnterAutomaticRouting() {
+        val records=listOf(evidence(small,ComputeBackend.NPU,1),evidence(ModelCatalog.npuProbe,ComputeBackend.CPU,1))
+        assertNull(MeasuredModelSelector.choose("hello",listOf(small,ModelCatalog.npuProbe),records))
+        assertFalse(ModelCatalog.npuProbe.canLoad)
+    }
 }

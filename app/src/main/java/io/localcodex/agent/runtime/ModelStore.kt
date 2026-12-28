@@ -58,7 +58,13 @@ object ModelCatalog {
         "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF/resolve/14ca103cf45a13b7d4bc0be0bf1958e907a40821/MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf",
         6819610624L,"eaf2ebe86871055a18785b2dc2ab57879db6da36bf6d01bf0a5742aef5870e17",label="MiniCPM5 15B/A2.5B Q3 LCO",
         compatibility="Экспериментальная: только скачивание",canLoad=false,reason="Тест на CPU выявил отсутствие alloc-only backend для LES. Запуск заблокирован до исправления и подтверждённого теста.")
-    val models = listOf(qwen15b, qwen4b, minicpm2b, minicpmLco, minicpm15b, qwen4moe, qwenVl4b)
+    // Tiny pinned diagnostic only; not eligible for normal chat or automatic routing.
+    val npuProbe = ModelSpec("qwen3-0.6b-q4_0-npu-probe","Qwen3-0.6B-Q4_0.gguf",
+        "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/233b3855f89029f46416b3e8fe5970c79b2ad25d/Qwen3-0.6B-Q4_0.gguf",
+        382156480L,"b7b25e3da47d2ed5dadb412377bf82f29414b379c87e6404e808dd29f1cf06bd",
+        label="Qwen3 0.6B Q4_0 · диагностика NPU",compatibility="CPU/HTP: только эксперимент",canLoad=false,
+        reason="Для сравнительной аппаратной пробы CPU и запрошенного NPU; не используется как агент.")
+    val models = listOf(qwen15b, qwen4b, minicpm2b, minicpmLco, minicpm15b, qwen4moe, qwenVl4b,npuProbe)
 }
 
 /**

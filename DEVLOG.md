@@ -40,3 +40,8 @@ This is an experimental Android agent, not a released or physically validated pr
 ### 0.11 candidate (2026-12-28)
 - Visible Codex agents completed independent GitHub build correlation and safe Android navigation designs; implemented typed exact push-run read and direct user app chooser. No model app-launch access. 83/83 integrated host tests.
 - 0.10 real Toybox Android test passed twice, 99 unit tests and ARM APK builds passed. Clipboard check remained unstable after confirmation/IME; separate real restored-chat clipboard scenario now tests exact button and actual system clip, independent of write confirmation scenario. No claim until new instrumented test passes.
+
+### 0.12 candidate (2026-12-28)
+- 0.11 passed 106 unit tests, 0 lint errors, and all three instrumented emulator scenarios (actual Toybox, synthetic model confirmation/restart/direct reads, actual system clipboard). Promoted exact 7507367 to dev/initial. No physical iQOO inference proof.
+- Optional pinned 382 MB Qwen3 0.6B Q4_0 CPU/NPU diagnostic: two sequential requested backends, no auto-routing/chat, own-process HTP selection log classified without exposing raw lines, no hardware execution claim. Native source and model pointer verified. Added explicit stop.
+- Development delivery CI can publish four bounded debug APK transfer parts with SHA manifests to avoid the oversized combined ZIP timeout; separate private debug re-signing still required.

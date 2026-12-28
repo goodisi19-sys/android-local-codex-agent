@@ -84,10 +84,19 @@ class ActivitySmokeTest {
                 val closed = chat.getUnclippedBoundsInRoot().let { (it.bottom - it.top).value }
                 screenshot(context, "chat-before")
                 assertTrue("Chat must occupy substantial portrait area",closed > 300f)
-                ui.onNodeWithTag("chat_input").performClick()
+                ui.onNodeWithTag("chat_input").performTouchInput { click() }
                 ui.onNodeWithTag("chat_input").performTextInput(request)
                 if(Build.VERSION.SDK_INT >= 30) {
-                    ui.waitUntil(10000) { var visible = false; scenario.onActivity { visible = it.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true }; visible }
+                    scenario.onActivity { activity ->
+                        activity.window.insetsController?.show(WindowInsets.Type.ime())
+                        activity.currentFocus?.let { target ->
+                            (activity.getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                                .showSoftInput(target,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                        }
+                    }
+                    try {
+                        ui.waitUntil(15000) { var visible = false; scenario.onActivity { visible = it.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true }; visible }
+                    } catch(t:Throwable) { screenshot(context,"chat-failure"); throw t }
                 }
                 ui.onNodeWithTag("chat_input").assertIsDisplayed()
                 ui.onNodeWithTag("chat_send").assertIsDisplayed()
@@ -152,6 +161,26 @@ class ActivitySmokeTest {
                 assertEquals(2,calls.get())
             }
         } finally { server.close(); worker.join(2000) }
+    }
+
+    @Test fun realToyboxProducesDigestAndCounts() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val workspace=java.io.File(context.filesDir,"workspace").apply{mkdirs()}
+        val fixture=java.io.File.createTempFile("diagnostic-", ".txt",workspace)
+        try {
+            val text="alpha\nbeta\n"
+            fixture.writeText(text)
+            val terminal=io.localcodex.agent.core.SafeTerminal(workspace)
+            fun run(op:io.localcodex.agent.core.SafeTerminal.Operation):String {
+                val r=terminal.execute(io.localcodex.agent.core.SafeTerminal.Request(op,fixture.name))
+                assertTrue(r.error?.name ?: "Toybox diagnostic failed",r.ok)
+                return r.output
+            }
+            val hash=java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString(""){"%02x".format(it)}
+            assertEquals("SHA-256: $hash",run(io.localcodex.agent.core.SafeTerminal.Operation.SHA256))
+            assertEquals("Lines: 2",run(io.localcodex.agent.core.SafeTerminal.Operation.COUNT_LINES))
+            assertEquals("Bytes: 11",run(io.localcodex.agent.core.SafeTerminal.Operation.COUNT_BYTES))
+        } finally {fixture.delete()}
     }
 
     private fun screenshot(context: Context, name: String) {

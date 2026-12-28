@@ -36,3 +36,5 @@ GitHub can read one explicitly selected workflow's push-run status for a capture
 ### 0.12 optional NPU experiment (in verification)
 
 A small pinned diagnostic-only GGUF may be downloaded explicitly to compare CPU and requested Hexagon NPU with the same synthetic prompt. The model never enters normal chat/auto routing. Native device-selection messages, if readable from the app's own process, are reported as hints rather than proof of hardware computation. No NPU support claim until physical verification.
+
+Current push-build observation also uses a durable private intent record that can be reconciled after app relaunch. Ambiguity is not silently resolved and a different unresolved observation requires an explicit stop. A separately tested one-shot dispatch permit state machine exists but is not wired to HTTP submission in this candidate.

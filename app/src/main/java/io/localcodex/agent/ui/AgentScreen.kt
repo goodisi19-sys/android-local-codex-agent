@@ -224,6 +224,7 @@ data class AgentScreenActions(
     val onGitHubRefreshRuns: () -> Unit = {},
     val onGitHubOverview: () -> Unit = {},
     val onGitHubExactBuild: () -> Unit = {},
+    val onGitHubAbandonObservation: () -> Unit = {},
     val onGitHubFilePathChange: (String) -> Unit = {},
     val onGitHubReadFile: () -> Unit = {},
     val onGitHubBaseBranchChange: (String) -> Unit = {},
@@ -817,6 +818,7 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                 OutlinedButton(onClick=actions.onGitHubExactBuild,enabled=!state.githubBusy && !state.busy && state.confirmation==null &&
                     state.githubDevBranch.isNotBlank() && state.githubDevBranch.lowercase() !in setOf("main","master") &&
                     state.githubWorkflow.trim().matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml"))) { Text("Проверить push-сборку текущего SHA") }
+                TextButton(onClick=actions.onGitHubAbandonObservation,enabled=!state.githubBusy && !state.busy && state.confirmation==null){Text("Прекратить местное наблюдение")}
                 state.githubExactBuild?.let { result -> Text(result,style=MaterialTheme.typography.bodySmall) }
                 Divider()
                 Text("Чтение файла", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)

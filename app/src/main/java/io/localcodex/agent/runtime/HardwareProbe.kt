@@ -93,7 +93,7 @@ object HardwareProbe {
             appendLine("requested=${r.requested.name} error=${r.error ?: "none"} hardware_execution_proven=false")
             r.sample?.let{s ->
                 appendLine("completed=${s.completed} exact_answer=${s.exactAnswer} output=${s.output}")
-                appendLine("load_ms=${s.loadMs} inference_ms=${s.inferenceMs} first_fragment_ms=${s.firstFragmentMs} native_ttft_ms=${s.profile.ttftMs} prefill_tps=${s.profile.prefillSpeed} decode_tps=${s.profile.decodeSpeed}")
+                appendLine("load_ms=${s.loadMs} inference_ms=${s.inferenceMs} first_fragment_ms=${s.firstFragmentMs} native_ttft_ms=${s.profile.ttftMs} prefill_tps=${s.profile.prefillSpeed} decode_tps=${s.profile.decodingSpeed}")
             }
             r.log?.let{appendLine("own_log_readable=${it.readable} htp0_selected_log=${it.selected} htp0_rejected_log=${it.rejected}")}
         }

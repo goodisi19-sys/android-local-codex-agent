@@ -59,6 +59,7 @@ class MainActivity : ComponentActivity() {
     private val verifiedSpecs = mutableSetOf<String>()
     private lateinit var githubTokens: AndroidKeystoreTokenStore
     private lateinit var githubMutations: GitHubClient
+    private lateinit var buildCoordinator: BuildCoordinator
     private var githubPending: GitHubMutationPreview? = null
     @Volatile private var embedded: EmbeddedGenieX? = null
     @Volatile private var omni: OmniWorkerClient? = null
@@ -145,6 +146,7 @@ class MainActivity : ComponentActivity() {
         routeStore=MeasuredRouteStore(applicationContext)
         githubTokens = AndroidKeystoreTokenStore(applicationContext)
         githubMutations = GitHubClient(githubTokens)
+        buildCoordinator=BuildCoordinator(FileBuildCoordinatorStore(File(noBackupFilesDir,"build-intent-v1.bin")))
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
         state = state.copy(autoRouting=prefs.getBoolean("autoRouting",true), modelOptions=ModelCatalog.models.map { m -> AgentModelOption(m.id,m.label,"${m.compatibility} · ${m.license}",m.totalBytes,m.canLoad,m.assets.joinToString("\n"){ it.source },if(m.canLoad)null else m.reason) }, embeddedModelId=prefs.getString("embeddedModel",ModelCatalog.qwen4b.id) ?: ModelCatalog.qwen4b.id, embeddedBackend=prefs.getString("embeddedBackend","CPU") ?: "CPU", deviceDetails = deviceInfo(), githubTokenStored = runCatching { githubTokens.token()!=null }.getOrDefault(false), endpoint = prefs.getString("endpoint", "http://127.0.0.1:8080") ?: "", modelId = prefs.getString("model", "") ?: "", darkTheme = prefs.getBoolean("dark", true))
         uiScope.launch {
@@ -219,6 +221,7 @@ class MainActivity : ComponentActivity() {
                     onGitHubRefreshRuns = { githubRuns() },
                     onGitHubOverview = { githubOverview() },
                     onGitHubExactBuild = { githubExactBuild() },
+                    onGitHubAbandonObservation = { abandonBuildObservation() },
                     onGitHubFilePathChange = { state = state.copy(githubFilePath=it,githubFileText=null) },
                     onGitHubReadFile = { githubFile() },
                     onGitHubBaseBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubOverview=null,githubExactBuild=null,githubBaseBranch=it) },
@@ -434,11 +437,43 @@ class MainActivity : ComponentActivity() {
             !workflow.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml"))) return
         state=state.copy(githubBusy=true,githubExactBuild=null)
         uiScope.launch {
-            val result=withContext(Dispatchers.IO){runCatching{GitHubScopedTools(GitHubClient(githubTokens),repo,branch,selectedWorkflow=workflow).buildStatus()}}
+            val result=withContext(Dispatchers.IO){runCatching{
+                val client=GitHubClient(githubTokens)
+                val head=client.branchHeadSha(repo,branch)
+                val path=".github/workflows/$workflow"
+                val scope=BuildRunScope(repo,branch,head.sha,path,"push",java.time.Instant.EPOCH)
+                val previous=buildCoordinator.current()
+                val same=previous?.scope?.let{it.repo==repo && it.branch==branch && it.headSha==head.sha && it.workflow==path && it.event=="push"}==true &&
+                    previous?.state!=BuildIntentState.ABANDONED
+                val intent=if(same) previous!! else {
+                    if(previous!=null && previous.state !in setOf(BuildIntentState.SUCCEEDED,BuildIntentState.FAILED,BuildIntentState.ABANDONED))
+                        return@runCatching "Уже отслеживается другой запуск. Завершите наблюдение явно, если нужно выбрать новый. Удалённая сборка не будет отменена."
+                    buildCoordinator.beginPush(scope,java.time.Instant.now().plusSeconds(600))
+                }
+                val correlated=buildCoordinator.reconcile(intent.taskId,client.exactWorkflowRuns(intent.scope))
+                val current=client.branchHeadSha(repo,branch)
+                "Workflow: $workflow\nSHA: ${intent.scope.headSha}\nСостояние: ${correlated.state}" +
+                    (correlated.bound?.let{"\nRun #${it.id}, попытка ${it.attempt}"} ?: "") +
+                    (if(current.sha!=intent.scope.headSha) "\nВетка изменилась: результат относится к ранее выбранному SHA." else "") +
+                    "\nЭто наблюдение; GitHub workflow не запускается повторно."
+            }}
             if(selectedRepo()!=repo || state.githubDevBranch.trim()!=branch || state.githubWorkflow.trim()!=workflow) {
                 state=state.copy(githubBusy=false);return@launch
             }
-            state=state.copy(githubBusy=false,githubExactBuild=result.getOrDefault("Не удалось проверить точную сборку."))
+            state=state.copy(githubBusy=false,githubExactBuild=result.getOrDefault("Не удалось сохранить или проверить точное наблюдение."))
+        }
+    }
+    private fun abandonBuildObservation() {
+        if(state.githubBusy || state.busy || state.confirmation!=null)return
+        state=state.copy(githubBusy=true)
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){runCatching{
+                val existing=buildCoordinator.current() ?: return@runCatching "Нет сохранённого наблюдения."
+                if(existing.scope.event!="push")return@runCatching "Нельзя удалить состояние возможного отправленного запуска."
+                buildCoordinator.abandonPush(existing.taskId)
+                "Наблюдение прекращено; GitHub workflow не отменён."
+            }.getOrDefault("Не удалось завершить наблюдение.")}
+            state=state.copy(githubBusy=false,githubExactBuild=result)
         }
     }
     private fun githubFile() {

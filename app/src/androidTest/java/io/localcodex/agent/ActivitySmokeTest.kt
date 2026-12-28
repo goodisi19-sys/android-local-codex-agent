@@ -17,6 +17,7 @@ import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Before
+import io.localcodex.agent.github.*
 import org.junit.Rule
 import org.junit.Test
 
@@ -213,6 +214,22 @@ class ActivitySmokeTest {
             assertEquals("Lines: 2",run(io.localcodex.agent.core.SafeTerminal.Operation.COUNT_LINES))
             assertEquals("Bytes: 11",run(io.localcodex.agent.core.SafeTerminal.Operation.COUNT_BYTES))
         } finally {fixture.delete()}
+    }
+
+    @Test fun realBuildIntentStoreSurvivesProcessObjectRestart() {
+        val c=InstrumentationRegistry.getInstrumentation().targetContext
+        val temp=java.nio.file.Files.createTempDirectory(c.noBackupFilesDir.toPath(),"buildstore-smoke-").toFile()
+        try {
+            val target=temp.resolve("intent.bin")
+            val now=java.time.Instant.now()
+            val scope=BuildRunScope(RepoRef("owner","repo"),"dev/test","a".repeat(40),".github/workflows/android.yml","workflow_dispatch",now,emptySet())
+            val first=BuildCoordinator(FileBuildCoordinatorStore(target)){now}
+            val p=first.prepareDispatch(scope,now.plusSeconds(60))
+            first.claimDispatch(p.taskId,p.scope)
+            val restored=BuildCoordinator(FileBuildCoordinatorStore(target)){now}
+            assertEquals(DispatchOutcome.CLAIMED,restored.current()!!.post)
+            assertTrue(runCatching{restored.claimDispatch(p.taskId,p.scope)}.isFailure)
+        }finally{temp.deleteRecursively()}
     }
 
     private fun screenshot(context: Context, name: String) {

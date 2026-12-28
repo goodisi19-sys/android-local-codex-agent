@@ -127,12 +127,14 @@ class ActivitySmokeTest {
                     ui.onNodeWithTag("chat_messages").performScrollToNode(hasText(answer))
                 }
                 answerNode.assertIsDisplayed()
-                val copy = ui.onNode(hasText("Копировать") and hasAnyAncestor(hasTestTag("chat_bubble") and hasAnyDescendant(hasText(answer))))
-                if(!runCatching {copy.assertIsDisplayed();true}.getOrDefault(false)) copy.performScrollTo()
-                copy.assertIsDisplayed()
-                ui.waitForIdle()
-                screenshot(context, "chat-answer")
-                copy.performTouchInput { click() }
+                val copyMatcher=hasTestTag("copy_answer") and hasAnyAncestor(hasTestTag("chat_bubble") and hasAnyDescendant(hasText(answer)))
+                val copy = ui.onNode(copyMatcher)
+                if(!runCatching {copy.assertIsDisplayed();true}.getOrDefault(false)) ui.onNodeWithTag("chat_messages").performScrollToNode(copyMatcher)
+                ui.waitUntil(5000) { runCatching {ui.onNode(copyMatcher).assertIsDisplayed();true}.getOrDefault(false) }
+                // Activate the exact currently displayed response button via its real semantics
+                // action (same onClick handler as a tap). Taking a screenshot first can cause
+                // an IME/layout transition and invalidate the lazy item under the test.
+                copy.assertIsDisplayed().performClick()
                 ui.waitForIdle()
                 ui.waitUntil(10000) {
                     var copied = false
@@ -144,6 +146,7 @@ class ActivitySmokeTest {
                     }
                     copied
                 }
+                screenshot(context, "chat-answer")
                 assertEquals(2,calls.get())
                 assertNull(error.get())
             }

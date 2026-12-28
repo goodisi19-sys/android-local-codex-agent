@@ -390,7 +390,7 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 message.timeLabel?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                                 Spacer(Modifier.weight(1f))
-                                if (!message.fromUser) TextButton(onClick = { actions.onCopy(message) }) { Text("Копировать") }
+                                if (!message.fromUser) TextButton(onClick = { actions.onCopy(message) }, modifier=Modifier.testTag("copy_answer").semantics{contentDescription="Копировать ответ"}) { Text("Копировать") }
                             }
                         }
                     }

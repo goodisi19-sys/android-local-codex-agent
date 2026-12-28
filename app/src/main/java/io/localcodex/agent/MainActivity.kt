@@ -707,7 +707,7 @@ class MainActivity : ComponentActivity() {
         if(state.busy || state.embeddedLoading || state.downloadingModel || state.benchmarking || state.testingApi || state.confirmation!=null) return
         getSharedPreferences("settings",MODE_PRIVATE).edit().putString("embeddedModel",modelId).putString("embeddedBackend",backend).apply()
         val old=detachGenieX(); val oldOmni=detachOmni()
-        state=state.copy(embeddedModelId=modelId,embeddedBackend=backend,embeddedReady=false,embeddedLoading=old!=null || oldOmni!=null,benchmarkSummary=null)
+        state=state.copy(embeddedModelId=modelId,embeddedBackend=backend,embeddedReady=false,portableCpuReady=false,embeddedLoading=old!=null || oldOmni!=null,benchmarkSummary=null)
         uiScope.launch {
             withContext(Dispatchers.IO) { runCatching { old?.close() }; runCatching { oldOmni?.close() } }
             state=state.copy(embeddedLoading=false)
@@ -718,7 +718,7 @@ class MainActivity : ComponentActivity() {
         if(!omniIdle() || selectedSpec()!=ModelCatalog.npuProbe || !state.embeddedInstalled || state.embeddedReady || state.runtimeMode!=AgentRuntimeMode.Embedded) return
         val cancel=AtomicBoolean(false);hardwareProbeCancel=cancel
         val old=detachGenieX();val oldOmni=detachOmni()
-        state=state.copy(benchmarking=true,hardwareProbing=true,embeddedReady=false,benchmarkSummary=null,embeddedStatus="Последовательно проверяем CPU и запрошенный NPU…")
+        state=state.copy(benchmarking=true,hardwareProbing=true,embeddedReady=false,portableCpuReady=false,benchmarkSummary=null,embeddedStatus="Последовательно проверяем CPU и запрошенный NPU…")
         uiScope.launch {
             val result=withContext(Dispatchers.IO){
                 runCatching {
@@ -726,7 +726,7 @@ class MainActivity : ComponentActivity() {
                     HardwareProbe.run(applicationContext,modelStore,{cancel.get()||destroying.get()}){hardwareProbeRuntime.set(it)}
                 }.getOrNull()
             }
-            state=state.copy(benchmarking=false,hardwareProbing=false,embeddedReady=false,
+            state=state.copy(benchmarking=false,hardwareProbing=false,embeddedReady=false,portableCpuReady=false,
                 benchmarkSummary=result?.let(HardwareProbe::report) ?: "Диагностика не завершена.",
                 embeddedStatus=if(cancel.get()) "Диагностика остановлена." else "Проба завершена; аппаратное исполнение NPU не доказано. Выберите основную модель.")
         }
@@ -746,7 +746,7 @@ class MainActivity : ComponentActivity() {
             val evidence=withContext(Dispatchers.IO){ r?.let{ result -> ModelCatalog.models.firstOrNull{ it.id==result.modelId }?.let{ spec->runCatching{routeStore.record(spec,result)}.getOrNull()} } }
             if(!model.isUsable()) {
                 if(embedded===model) detachGenieX()
-                state=state.copy(embeddedReady=false,embeddedStatus=if(RuntimeLease.isOccupied()) "Нативная модель не освободилась; принудительно остановите приложение перед новой загрузкой." else "Загрузите модель снова.")
+                state=state.copy(embeddedReady=false,portableCpuReady=false,embeddedStatus=if(RuntimeLease.isOccupied()) "Нативная модель не освободилась; принудительно остановите приложение перед новой загрузкой." else "Загрузите модель снова.")
             }
             state=state.copy(benchmarking=false,benchmarkSummary=r?.copyReport() ?: "Тест завершился ошибкой",routingStatus=if(evidence?.validated==true) "Профиль прошёл тесты и доступен автовыбору." else "Профиль не прошёл все тесты; автовыбор не будет его использовать.")
         }
@@ -816,14 +816,14 @@ class MainActivity : ComponentActivity() {
             } else state=state.copy(routingStatus="Нет проверенных установленных профилей для автовыбора; используется ручной.")
         }
         val c = try { client() } catch (_:Exception) {
-            if(omni?.isAlive()==false) { val dead=detachOmni(); state=state.copy(embeddedReady=false,embeddedStatus="Процесс Omni остановлен"); uiScope.launch(Dispatchers.IO){runCatching{dead?.close()}} }
+            if(omni?.isAlive()==false) { val dead=detachOmni(); state=state.copy(embeddedReady=false,portableCpuReady=false,embeddedStatus="Процесс Omni остановлен"); uiScope.launch(Dispatchers.IO){runCatching{dead?.close()}} }
             append(if (state.runtimeMode == AgentRuntimeMode.Embedded) "Откройте «Модели», скачайте и загрузите модель." else "Выберите идентификатор модели и адрес локального API в Настройках. Подключение не подтверждено.", false); return
         }
         run(text, c, history)
     }
     private fun routeLoadThenRun(choices: List<RouteDecision>,text:String,history:List<ChatMessage>) {
         val first=choices.firstOrNull() ?: return
-        state=state.copy(embeddedLoading=true,embeddedReady=false,embeddedStatus="Автовыбор: загрузка ${first.spec.label}…",embeddedModelId=first.spec.id,embeddedBackend=first.backend.name,modelTotalBytes=first.spec.totalBytes)
+        state=state.copy(embeddedLoading=true,embeddedReady=false,portableCpuReady=false,embeddedStatus="Автовыбор: загрузка ${first.spec.label}…",embeddedModelId=first.spec.id,embeddedBackend=first.backend.name,modelTotalBytes=first.spec.totalBytes)
         val old=detachGenieX()
         uiScope.launch {
             val result=withContext(Dispatchers.IO){
@@ -875,7 +875,7 @@ class MainActivity : ComponentActivity() {
             }
             if (!stopFinished || embedded?.isUsable()==false) {
                 detachGenieX()?.requestShutdown()
-                state=state.copy(embeddedReady=false,embeddedStatus=if(RuntimeLease.isOccupied())
+                state=state.copy(embeddedReady=false,portableCpuReady=false,embeddedStatus=if(RuntimeLease.isOccupied())
                     "Освобождение нативной модели не подтверждено. Если загрузка недоступна, принудительно остановите приложение в настройках Android и откройте снова."
                     else "Нативная модель остановлена; загрузите её снова.")
                 if(RuntimeLease.isOccupied()) append("Нативная операция больше не ожидается, но освобождение памяти не подтверждено. При необходимости принудительно остановите приложение в настройках Android.",false)
@@ -884,7 +884,7 @@ class MainActivity : ComponentActivity() {
             for(verified in result.verifiedActionResults) { append("Подтверждённый результат: $verified",false); logEvent("INFO","Подтверждённое действие завершено") }
             if(result.verifiedActionResults.isNotEmpty()) refreshVerifiedReceipts()
             if(result.receiptPersistenceFailed) append("Действие выполнено, но постоянный журнал не сохранился. Проверьте результат перед повтором.", false)
-            if(omni?.isAlive()==false) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}}; state=state.copy(embeddedReady=false,embeddedStatus="Процесс Omni остановлен; загрузите модель снова") }
+            if(omni?.isAlive()==false) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}}; state=state.copy(embeddedReady=false,portableCpuReady=false,embeddedStatus="Процесс Omni остановлен; загрузите модель снова") }
             if (cancel.get()) {
                 result.confirmation?.let { loop?.reject(it.token) }
                 state=state.copy(busy=false,paused=false,pauseAvailable=false,activeTaskTitle=null,tasks=state.tasks.map{if(it.id==tid)it.copy(state="Остановлена") else it})
@@ -996,7 +996,7 @@ class MainActivity : ComponentActivity() {
         if(state.busy || state.downloadingModel || state.embeddedLoading || state.benchmarking || state.testingApi || state.confirmation!=null) return
         val spec=selectedSpec()
         val old=detachGenieX(); val oldOmni=detachOmni()
-        state=state.copy(embeddedLoading=true,embeddedReady=false)
+        state=state.copy(embeddedLoading=true,embeddedReady=false,portableCpuReady=false)
         uiScope.launch {
             val ok=withContext(Dispatchers.IO){ runCatching { old?.close(); oldOmni?.close(); modelStore.remove(spec) }.getOrDefault(false) }
             verifiedSpecs.remove(spec.id)
@@ -1028,7 +1028,7 @@ class MainActivity : ComponentActivity() {
         if(!selectedSpec().canLoad) {state=state.copy(embeddedStatus=selectedSpec().reason);return}
         val spec=selectedSpec(); val backend=selectedBackend()
         val oldOmni=detachOmni(); val old=detachGenieX()
-        state = state.copy(embeddedLoading=true,embeddedReady=false,embeddedStatus="Загрузка в память…")
+        state = state.copy(embeddedLoading=true,embeddedReady=false,portableCpuReady=false,embeddedStatus="Загрузка в память…")
         uiScope.launch {
             val resolved = withContext(Dispatchers.IO) { runCatching { old?.close(); oldOmni?.close(); EmbeddedGenieX.open(applicationContext,modelStore,spec,backend,cancelled=destroying::get).takeIf { adoptGenieX(it) } }.getOrNull() }
             if(resolved!=null) verifiedSpecs.add(spec.id)
@@ -1039,7 +1039,7 @@ class MainActivity : ComponentActivity() {
     private fun probeOmni() {
         if(!omniIdle() || state.runtimeMode!=AgentRuntimeMode.Embedded || state.embeddedReady) return
         val old=detachGenieX(); val oldOmni=detachOmni()
-        state=state.copy(omniProbing=true,embeddedLoading=true,embeddedReady=false,omniProven=false,omniProbeStatus="Проверка установленного runtime…")
+        state=state.copy(omniProbing=true,embeddedLoading=true,embeddedReady=false,portableCpuReady=false,omniProven=false,omniProbeStatus="Проверка установленного runtime…")
         uiScope.launch {
             val result=withContext(Dispatchers.IO) {
                 runCatching { old?.close(); oldOmni?.close(); OmniWorkerClient.probe(applicationContext,destroying::get) }.getOrNull()
@@ -1048,27 +1048,44 @@ class MainActivity : ComponentActivity() {
         }
     }
     private fun loadOmni() {
-        if(!omniIdle() || state.runtimeMode!=AgentRuntimeMode.Embedded || state.embeddedReady || !state.embeddedInstalled || !state.omniProven) return
+        if(!omniIdle() || state.runtimeMode!=AgentRuntimeMode.Embedded || state.embeddedReady || !state.embeddedInstalled) return
         val spec=selectedSpec()
-        if(spec!=ModelCatalog.minicpm2b && spec!=ModelCatalog.minicpmLco) return
-        val heavy=spec==ModelCatalog.minicpmLco
-        if(heavy) { state=state.copy(embeddedStatus="LES CPU пока несовместим; запуск отключён."); return }
-        val evidence=omniEvidence
-        if(heavy && evidence?.passed!=true) return
+        val portable=spec==ModelCatalog.qwen4b
+        if(!portable && spec!=ModelCatalog.minicpm2b && spec!=ModelCatalog.minicpmLco) return
+        if(spec==ModelCatalog.minicpmLco) { state=state.copy(embeddedStatus="LES CPU пока несовместим; запуск отключён."); return }
+        if(!portable && !state.omniProven) return
+        // Explicit choice only; never attempt a second runtime while ownership is uncertain.
+        if(RuntimeLease.isOccupied() && embedded==null && omni==null) {
+            state=state.copy(embeddedStatus="Освобождение нативного runtime не подтверждено. Принудительно остановите приложение перед новой загрузкой.")
+            return
+        }
         val old=detachGenieX(); val oldOmni=detachOmni()
-        state=state.copy(embeddedLoading=true,embeddedReady=false,embeddedBackend="CPU",embeddedStatus="Проверка весов и запуск Omni…",benchmarkSummary=null)
+        var probeOk=state.omniProven
+        state=state.copy(embeddedLoading=true,embeddedReady=false,portableCpuReady=false,embeddedBackend="CPU",
+            embeddedStatus=if(portable) "Проверка весов и запуск совместимого CPU…" else "Проверка весов и запуск Omni…",benchmarkSummary=null)
         uiScope.launch {
             val result=withContext(Dispatchers.IO) {
                 runCatching {
                     old?.close(); oldOmni?.close()
-                    OmniWorkerClient.open(applicationContext,modelStore,spec,allowHeavyTrial=heavy,smokeEvidence=evidence,cancelled=destroying::get).also {
+                    check(!RuntimeLease.isOccupied()) { "Native runtime already active" }
+                    if(portable && !probeOk) {
+                        probeOk=OmniWorkerClient.probe(applicationContext,destroying::get).available
+                        check(probeOk) { "Portable CPU runtime probe failed" }
+                    }
+                    OmniWorkerClient.open(applicationContext,modelStore,spec,allowHeavyTrial=false,smokeEvidence=null,cancelled=destroying::get).also {
                         adoptOmni(it)
                     }
                 }
             }
             val ready=result.isSuccess && omni?.isAlive()==true
-            if(heavy) { omniEvidence=null }
-            state=state.copy(embeddedLoading=false,embeddedReady=ready,omni2bVerified=if(heavy) false else state.omni2bVerified,embeddedStatus=if(ready) "Omni CPU: модель загружена; качество и скорость ещё не измерены" else "Не удалось загрузить Omni. Проверьте свободную ОЗУ, выполните пробу и тест 2B повторно.")
+            state=state.copy(embeddedLoading=false,embeddedReady=ready,portableCpuReady=portable && ready,omniProven=probeOk,
+                omniProbeStatus=if(portable && ready) "Совместимый CPU-runtime запущен. Инференс на этом устройстве ещё не проверен." else if(portable && !probeOk) "Не удалось проверить совместимый CPU-runtime." else state.omniProbeStatus,
+                routingStatus=if(portable && ready) "Ручной выбор: совместимый CPU, без GenieX GPU/NPU" else state.routingStatus,
+                embeddedStatus=if(ready && portable) "Совместимый CPU: Qwen3 4B загружена; качество и скорость на устройстве ещё не измерены"
+                    else if(ready) "Omni CPU: модель загружена; качество и скорость ещё не измерены"
+                    else if(RuntimeLease.isOccupied()) "Освобождение нативного runtime не подтверждено. Принудительно остановите приложение перед новой загрузкой."
+                    else if(portable) "Не удалось загрузить совместимый CPU. Проверьте свободную ОЗУ и повторите попытку."
+                    else "Не удалось загрузить Omni. Проверьте свободную ОЗУ, выполните пробу и тест 2B повторно.")
         }
     }
     private fun testOmni() {
@@ -1077,10 +1094,11 @@ class MainActivity : ComponentActivity() {
         state=state.copy(benchmarking=true,benchmarkSummary=null)
         uiScope.launch {
             val evidence=withContext(Dispatchers.IO) { runCatching { active.runSmokeTest() }.getOrNull() }
-            if(!active.isHeavy) omniEvidence=evidence?.takeIf{it.passed}
+            val is2b=active.modelId==ModelCatalog.minicpm2b.id
+            if(is2b) omniEvidence=evidence?.takeIf{it.passed && it.modelId==ModelCatalog.minicpm2b.id && it.modelSha256==ModelCatalog.minicpm2b.sha256}
             val alive=active.isAlive()
             if(!alive) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}} }
-            state=state.copy(benchmarking=false,embeddedReady=alive,omni2bVerified=if(active.isHeavy) false else omniEvidence!=null,
+            state=state.copy(benchmarking=false,embeddedReady=alive,portableCpuReady=alive && active.modelId==ModelCatalog.qwen4b.id,omni2bVerified=omniEvidence!=null,
                 benchmarkSummary=evidence?.copyReport() ?: "Тест завершился ошибкой",
                 omniProbeStatus=if(evidence?.passed==true) "Фактический CPU-инференс подтверждён: ${active.modelId}" else "Контрольный ответ не прошёл проверку")
         }

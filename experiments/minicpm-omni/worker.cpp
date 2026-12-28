@@ -24,14 +24,17 @@ int main(int argc,char **argv) {
         lcw::response(std::cout,"ok","probe","cpu-only backend init; fixed Jinja smoke ok"); return 0;
     }
     unsigned bank=0, context=0, threads=0;
-    if(argc!=6 || std::strcmp(argv[1],"--serve") || !arg_number(argv[3],bank,16) || (bank!=0 && bank!=16) ||
-       !arg_number(argv[4],context,4096) || context<256 || (bank && context>512) ||
-       !arg_number(argv[5],threads,8) || threads==0) { lcw::response(std::cout,"error","bad_args",""); return 2; }
+    const bool qwen4b=argc==6 && !std::strcmp(argv[1],"--serve-qwen4b");
+    if(argc!=6 || (!qwen4b && std::strcmp(argv[1],"--serve")) || !arg_number(argv[3],bank,16) || (bank!=0 && bank!=16) || (qwen4b && bank!=0) ||
+       !arg_number(argv[4],context,4096) || context<256 || (bank && context>512) || (qwen4b && context!=2048) ||
+       !arg_number(argv[5],threads,8) || threads==0 || (qwen4b && threads!=4)) { lcw::response(std::cout,"error","bad_args",""); return 2; }
     struct stat st{};
     // Defense in depth: host validates immutable model SHA256 and length before launching.
     // Exact sizes prevent accidental 15B mmap or loading an arbitrary large file.
-    const long long expected_size=bank ? 6819610624LL : 1561318368LL;
-    if(stat(argv[2],&st)!=0||!S_ISREG(st.st_mode)||st.st_size!=expected_size){
+    const long long expected_size=qwen4b ? 1886997600LL : (bank ? 6819610624LL : 1561318368LL);
+    const char* slash=std::strrchr(argv[2],'/');
+    const char* name=slash ? slash+1 : argv[2];
+    if((qwen4b && std::strcmp(name,"Qwen3-4B-Instruct-2507-Q3_K_S.gguf")) || lstat(argv[2],&st)!=0||!S_ISREG(st.st_mode)||st.st_size!=expected_size){
         lcw::response(std::cout,"error","unexpected_model_file","");return 2;
     }
     auto mp=llama_model_default_params(); mp.n_gpu_layers=0; mp.use_mmap=true; mp.use_mlock=false;

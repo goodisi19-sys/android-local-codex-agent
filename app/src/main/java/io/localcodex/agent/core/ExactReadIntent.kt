@@ -9,7 +9,7 @@ package io.localcodex.agent.core
  */
 internal object ExactReadIntent {
     private val exact = Regex(
-        "(?iu)(?:выведи|покажи|верни|напиши|ответь)\\s+(?:только\\s+)?(?:точное\\s+)?(?:значение|идентификатор|код|строку|содержимое)(?:\\s+без\\s+пояснений|\\s+дословно)|ответь\\s+только\\s+(?:значением|идентификатором|кодом)|(?:return|show|output|print)\\s+only\\s+(?:the\\s+)?(?:exact\\s+)?(?:value|identifier|code)|(?:return|show|output|print)\\s+(?:the\\s+)?exact\\s+(?:value|identifier|code)\\s+without\\s+explanation"
+        "(?iu)(?:выведи|покажи|верни|напиши|ответь)\\s+(?:только\\s+)?(?:(?:его|её|ее)\\s+)?(?:точное\\s+)?(?:значение|идентификатор|код|строку|содержимое)(?:\\s+без\\s+пояснений|\\s+дословно)|ответь\\s+только\\s+(?:значением|идентификатором|кодом)|(?:return|show|output|print)\\s+only\\s+(?:the\\s+)?(?:exact\\s+)?(?:value|identifier|code)|(?:return|show|output|print)\\s+(?:the\\s+)?exact\\s+(?:value|identifier|code)\\s+without\\s+explanation"
     )
     private val otherAction = Regex(
         "(?iu)созда|запис|измен|удал|замен|перемест|скопируй\\s+в|сравни|объясни|проанализируй|рассчитай|запусти|собери|отправ|потом|затем|\\b(?:write|create|edit|delete|replace|move|compare|explain|analyze|calculate|execute|build|send|then)\\b"

@@ -1,7 +1,7 @@
 package io.localcodex.agent.runtime
 
 import android.content.Context
-import io.localcodex.agent.core.ChatClient
+import io.localcodex.agent.core.ConservativeContextClient
 import io.localcodex.agent.core.ChatMessage
 import io.localcodex.agent.core.ChatReply
 import io.localcodex.agent.core.SecretRedactor
@@ -102,12 +102,15 @@ internal object Lcw1 {
 /** Package-installed, CPU-only experimental worker. No executable/model paths are accepted from model or UI text. */
 class OmniWorkerClient private constructor(
     private val worker: WorkerSession,
-    val modelId: String,
+    private val spec: ModelSpec,
     val isHeavy: Boolean,
     val contextTokens: Int,
     val maxOutputTokens: Int,
     val loadMetrics: OmniReplyMetrics
-) : ChatClient, Closeable {
+) : ConservativeContextClient, Closeable {
+    // Host uses compact plans/read-only payloads; native tokenizer remains authoritative.
+    override val conservativeContextTokens: Int get() = contextTokens
+    val modelId: String get() = spec.id
     private val closing = AtomicBoolean(false)
     @Volatile var lastMetrics: OmniReplyMetrics? = null
         private set
@@ -130,15 +133,15 @@ class OmniWorkerClient private constructor(
 
     fun isAlive(): Boolean = !closing.get() && worker.isAlive()
 
-    /** Actual fixed synthetic smoke for either model; only passing 2B can authorize heavy trial. */
+    /** Actual fixed synthetic smoke; only passing MiniCPM 2B can authorize a separate heavy trial. */
     @Synchronized fun runSmokeTest(): OmniSmokeEvidence {
         lastMetrics = null
         val answer = runCatching {
             complete(listOf(ChatMessage("user", "Вычисли 17+28. Ответь только числом.")), 48).content.trim()
         }.getOrDefault("")
-        val sha = if (isHeavy) ModelCatalog.minicpmLco.sha256 else ModelCatalog.minicpm2b.sha256
+        val sha = spec.sha256
         val evidence = OmniSmokeEvidence(modelId, sha, answer == "45", elapsedMs(), lastMetrics, answer.take(1000))
-        if (!isHeavy) synchronized(gateLock) { smokeTicket = evidence.takeIf { it.passed && it.metrics != null } }
+        if (spec == ModelCatalog.minicpm2b) synchronized(gateLock) { smokeTicket = evidence.takeIf { it.passed && it.metrics != null } }
         return evidence
     }
 
@@ -282,7 +285,7 @@ class OmniWorkerClient private constructor(
          */
         fun open(context: Context, store: ModelStore, spec: ModelSpec, allowHeavyTrial: Boolean = false,
                  smokeEvidence: OmniSmokeEvidence? = null, cancelled: () -> Boolean = { false }): OmniWorkerClient {
-            require(spec == ModelCatalog.minicpm2b || spec == ModelCatalog.minicpmLco)
+            require(spec == ModelCatalog.minicpm2b || spec == ModelCatalog.minicpmLco || spec == ModelCatalog.qwen4b)
             val heavy = spec == ModelCatalog.minicpmLco
             require(!heavy) { "LES CPU backend is blocked until verified" }
             synchronized(gateLock) { require(probePassed) { "Run the native worker probe first" } }
@@ -301,7 +304,7 @@ class OmniWorkerClient private constructor(
                 val expectedDir = File(context.filesDir, "models").canonicalFile
                 val canonicalModel = model.canonicalFile
                 require(canonicalModel.parentFile == expectedDir && canonicalModel.name == spec.filename &&
-                    canonicalModel.isFile && canonicalModel.length() == spec.totalBytes) { "Model outside the app-managed model store" }
+                    canonicalModel.isFile && !java.nio.file.Files.isSymbolicLink(model.toPath()) && canonicalModel.length() == spec.totalBytes) { "Model outside the app-managed model store" }
                 val memory = RuntimeRamGuard.read(context)
                 require(!memory.lowMemory && (if (heavy) memory.availableBytes >= 5_120_000_000L else RuntimeRamGuard.mayLoad(spec, memory))) { "Insufficient available RAM" }
                 val bank = if (heavy) 16 else 0
@@ -309,11 +312,12 @@ class OmniWorkerClient private constructor(
                 val cap = if (heavy) 256 else 512
                 check(!cancelled())
                 launchOwnsLease = true
-                session = launch(context, listOf("--serve", canonicalModel.absolutePath, bank.toString(), contextSize.toString(), "4"), lease)
+                val mode = if (spec == ModelCatalog.qwen4b) "--serve-qwen4b" else "--serve"
+                session = launch(context, listOf(mode, canonicalModel.absolutePath, bank.toString(), contextSize.toString(), "4"), lease)
                 val ready = session.exchange(null, if (heavy) HEAVY_LOAD_TIMEOUT_MS else LOAD_TIMEOUT_MS, cancelled)
                 check(!cancelled())
                 check(ready.ok && ready.reason == "ready" && ready.payload == "cpu-only") { "Worker model load failed" }
-                return OmniWorkerClient(session, spec.id, heavy, contextSize, cap, ready.metrics)
+                return OmniWorkerClient(session, spec, heavy, contextSize, cap, ready.metrics)
             } catch (e: Throwable) {
                 if (session != null) session.close() else if (!launchOwnsLease) lease.release()
                 if (e is IOException) throw IllegalStateException("Packaged worker execution denied or unavailable")

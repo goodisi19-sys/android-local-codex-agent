@@ -131,6 +131,7 @@ data class AgentUiState(
     val embeddedStatus: String = "Встроенная модель не проверена",
     val embeddedInstalled: Boolean = false,
     val embeddedReady: Boolean = false,
+    val portableCpuReady: Boolean = false,
     val embeddedLoading: Boolean = false,
     val downloadingModel: Boolean = false,
     val modelDownloadedBytes: Long = 0L,
@@ -519,6 +520,7 @@ private fun TaskDetailsPage(task: AgentTaskRow?, actions: AgentScreenActions) {
 private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
     val clipboard = LocalClipboardManager.current
     val selectedOption = state.modelOptions.firstOrNull { it.id == state.embeddedModelId }
+    val portableQwen = selectedOption?.id == "qwen3-4b-instruct-2507-q3_k_s"
     val omni2b = selectedOption?.id == "minicpm5-2b-q4_k_m"
     val omniLco = selectedOption?.id == "minicpm5-15b-a2.5b-q3-gud-lco"
     val canExperiment = state.runtimeMode == AgentRuntimeMode.Embedded && !state.busy && !state.downloadingModel && !state.embeddedLoading && !state.benchmarking && !state.omniProbing && !state.testingApi && !state.githubBusy && state.confirmation==null
@@ -647,8 +649,14 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                         OutlinedButton(onClick={ removeReview=selectedOption },enabled=selectable && selectedOption!=null) { Text("Очистить файлы модели") }
                     } else {
                         if (selectedOption?.canLoad == true) {
-                            if (state.embeddedReady) StatePill("Выбранная модель готова к работе")
-                            else Button(onClick = actions.onLoadEmbeddedModel, enabled = selectable && state.runtimeMode == AgentRuntimeMode.Embedded) { Text("Загрузить в память") }
+                            if (state.embeddedReady) StatePill(if (state.portableCpuReady) "Совместимый CPU · модель загружена" else "Выбранная модель готова к работе")
+                            else {
+                                Button(onClick = actions.onLoadEmbeddedModel, enabled = selectable && state.runtimeMode == AgentRuntimeMode.Embedded) { Text("Загрузить в память") }
+                                if (portableQwen) {
+                                    OutlinedButton(onClick = actions.onLoadOmni, enabled = canExperiment) { Text("Загрузить совместимый CPU") }
+                                    Text("Отдельный совместимый CPU-runtime использует те же веса, без GenieX GPU/NPU.", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
                         } else if(selectedOption?.id=="qwen3-0.6b-q4_0-npu-probe") {
                             StatePill("Модель только для аппаратной проверки")
                             Button(onClick=actions.onHardwareProbe, enabled=selectable && state.runtimeMode==AgentRuntimeMode.Embedded) {Text("Сравнить CPU и NPU")}
@@ -676,7 +684,11 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                         if (omniLco && !state.omni2bVerified && !state.embeddedReady) Text("Сначала требуется подтверждённый физический тест инференса MiniCPM5 2B.", style = MaterialTheme.typography.bodySmall)
                         OutlinedButton(onClick = actions.onTestOmni, enabled = canExperiment && state.omniProven && state.embeddedInstalled && state.embeddedReady) { Text("Проверить фактический инференс") }
                     }
-                    OutlinedButton(onClick = actions.onBenchmarkEmbedded, enabled = selectedOption?.canLoad == true && state.embeddedReady && selectable && state.runtimeMode == AgentRuntimeMode.Embedded) {
+                    if (portableQwen && state.portableCpuReady && state.embeddedReady) {
+                        Text(state.omniProbeStatus, style = MaterialTheme.typography.bodySmall)
+                        OutlinedButton(onClick = actions.onTestOmni, enabled = canExperiment) { Text("Проверить фактический CPU-инференс") }
+                    }
+                    OutlinedButton(onClick = actions.onBenchmarkEmbedded, enabled = selectedOption?.canLoad == true && state.embeddedReady && !state.portableCpuReady && selectable && state.runtimeMode == AgentRuntimeMode.Embedded) {
                         Text(if (state.benchmarking) "Измерение…" else "Проверить скорость и качество")
                     }
                     if (state.benchmarking) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())

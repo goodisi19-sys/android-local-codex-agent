@@ -27,5 +27,7 @@ class ExactReadIntentTest {
         assertFalse(ExactReadIntent.matches("Выведи значение без пояснений из value.txt","value.txt","key: value"))
         assertFalse(ExactReadIntent.matches("Выведи значение без пояснений из value.txt","value.txt","a\nb"))
         assertTrue(ExactReadIntent.matches("Return only the exact identifier from value.txt","value.txt",value))
+        assertTrue(ExactReadIntent.matches("Прочитай файл value.txt и выведи его точное содержимое без пояснений.","value.txt",value))
+        assertFalse(ExactReadIntent.matches("Прочитай файл value.txt и выведи его точное содержимое без пояснений, затем замени его.","value.txt",value))
     }
 }

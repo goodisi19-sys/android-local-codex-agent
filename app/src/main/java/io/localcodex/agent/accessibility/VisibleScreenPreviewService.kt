@@ -9,6 +9,8 @@ import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.os.SystemClock
+import android.os.Build
+import android.app.KeyguardManager
 
 /** A short-lived, read-only snapshot of a manually selected app. No events are stored or streamed. */
 data class VisibleScreenPreview(val packageName: String, val lines: List<String>, val capturedAtElapsedMs: Long)
@@ -19,6 +21,10 @@ class VisibleScreenPreviewService : AccessibilityService() {
             // Only a physical accessibility button press can trigger a read.
             captureSelectedApp()
         }
+        override fun onAvailabilityChanged(controller: AccessibilityButtonController, available:Boolean) {
+            buttonAvailable=available
+            if(!available) clearSelection()
+        }
     }
 
     override fun onServiceConnected() {
@@ -27,6 +33,7 @@ class VisibleScreenPreviewService : AccessibilityService() {
         serviceInfo = serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_REQUEST_ACCESSIBILITY_BUTTON }
         accessibilityButtonController.registerAccessibilityButtonCallback(callback)
         connected = true
+        buttonAvailable=accessibilityButtonController.isAccessibilityButtonAvailable
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -36,6 +43,7 @@ class VisibleScreenPreviewService : AccessibilityService() {
     override fun onDestroy() {
         runCatching { accessibilityButtonController.unregisterAccessibilityButtonCallback(callback) }
         connected = false
+        buttonAvailable=false
         clearSelection()
         super.onDestroy()
     }
@@ -47,6 +55,7 @@ class VisibleScreenPreviewService : AccessibilityService() {
             lastPreview = null
             p
         } ?: return
+        if((getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked != false) return
         val root = rootInActiveWindow ?: return
         try {
             val pkg = root.packageName?.toString() ?: return
@@ -64,7 +73,7 @@ class VisibleScreenPreviewService : AccessibilityService() {
         val cls = node.className?.toString().orEmpty()
         val text = node.text?.toString().orEmpty()
         val description = node.contentDescription?.toString().orEmpty()
-        if (node.isPassword || sensitive.containsMatchIn("$text $description $cls")) return false
+        if (node.isPassword || (Build.VERSION.SDK_INT>=34 && node.isAccessibilityDataSensitive) || sensitive.containsMatchIn("$text $description $cls")) return false
         if (!node.isEditable && !cls.contains("EditText", ignoreCase = true)) {
             listOf(text, description).distinct().filter { it.isNotBlank() }.forEach { label ->
                 // Omit token-like strings and redact known credential patterns as a conservative fallback.
@@ -92,11 +101,12 @@ class VisibleScreenPreviewService : AccessibilityService() {
         private var lastPreview: VisibleScreenPreview? = null
         @Volatile var connected: Boolean = false
             private set
-        private val sensitive = Regex("(?i)password|passcode|sign.in|log.in|verification code|one.time|otp|bank|payment|credit card|biometric|unlock|security|permission|authentication|парол|пин.код|код подтверж|вход в аккаунт|оплат|банк|разрешени|безопасност|биометри|разблокир")
+        @Volatile var buttonAvailable:Boolean=false
+            private set
+        private val sensitive = Regex("(?iu)password|passcode|sign.in|log.in|verification code|one.time|otp|bank|payment|credit card|biometric|unlock|security|permission|authentication|парол|пин.код|код подтверж|вход в аккаунт|оплат|банк|разрешени|безопасност|биометри|разблокир")
         private val tokenLike = Regex("(?i)(bearer|api[_ -]?key|secret|access[_ -]?token)\\s*[:=]?|\\b[A-Za-z0-9_-]{24,}\\b")
         private val privateData = Regex("\\b[0-9]{6,}\\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
-        private val blocked = Regex("(?i)(android\\.|systemui|settings|packageinstaller|permissioncontroller|keyguard|launcher|bank|wallet|pay|authenticator|password|security|credential|vending|finance)")
-        private fun isBlockedPackage(pkg: String): Boolean = pkg == "android" || blocked.containsMatchIn(pkg)
+        private fun isBlockedPackage(pkg: String): Boolean = !LaunchableApplicationPolicy.packageAllowed(pkg)
 
         fun openAccessibilitySettings(context: Context) {
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -104,7 +114,7 @@ class VisibleScreenPreviewService : AccessibilityService() {
 
         /** Only call from direct app UI click after user picks this exact installed package. Expires in 60 sec. */
         fun prepareManualPreview(packageName: String): Boolean = synchronized(lock) {
-            if (!connected || !packageName.matches(Regex("[A-Za-z0-9_.]+")) || isBlockedPackage(packageName)) return@synchronized false
+            if (!connected || !buttonAvailable || !packageName.matches(Regex("[A-Za-z0-9_.]+")) || isBlockedPackage(packageName)) return@synchronized false
             lastPreview = null
             selection = Selection(packageName, SystemClock.elapsedRealtime() + 60_000L, ++selectionGeneration)
             true

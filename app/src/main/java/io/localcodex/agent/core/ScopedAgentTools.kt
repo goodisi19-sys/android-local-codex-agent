@@ -12,6 +12,7 @@ interface ScopedAgentTools {
     fun issues(): String = "Issue metadata unavailable."
     fun pullRequests(): String = "Pull request metadata unavailable."
     fun changes(): String = "Branch comparison unavailable."
+    fun buildStatus(): String = "Exact build status unavailable."
     fun read(path: String): String
     fun prepareCommit(path: String, content: String, message: String): ScopedMutation
     fun prepareDispatch(workflow: String): ScopedMutation

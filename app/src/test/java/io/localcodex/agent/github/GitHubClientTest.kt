@@ -303,4 +303,91 @@ class GitHubClientTest {
         assertTrue(runCatching{c.pullRequests(repo)}.isFailure)
         assertTrue(runCatching{c.compareBranches(repo,"main","dev")}.isFailure)
     }
+
+    private fun exactRunJson(
+        id: Long = 501, attempt: Long = 1, branch: String = "dev", sha: String = "b".repeat(40),
+        path: String = ".github/workflows/android.yml@refs/heads/dev", event: String = "push",
+        headRepo: String = "owner/app", status: String = "queued", conclusion: String? = null,
+        created: String = "2026-12-28T10:00:00Z", updated: String = "2026-12-28T10:00:02Z",
+    ) = """{"total_count":1,"workflow_runs":[{"id":$id,"run_attempt":$attempt,"head_branch":"$branch","head_sha":"$sha","path":"$path","event":"$event","head_repository":{"full_name":"$headRepo"},"repository":{"full_name":"owner/app"},"status":"$status","conclusion":${conclusion?.let { "\"$it\"" } ?: "null"},"created_at":"$created","updated_at":"$updated"}]}"""
+
+    private fun exactScope(prior: Set<Long> = emptySet()) = BuildRunScope(
+        RepoRef("owner", "app"), "dev", "b".repeat(40), ".github/workflows/android.yml", "push",
+        java.time.Instant.parse("2026-12-28T09:59:59Z"), prior
+    )
+
+    @Test fun exactRunListingPinsBranchShaWorkflowAndEventInReadOnlyRequest() {
+        val repo = RepoRef("owner", "app")
+        val t = FakeTransport(branchResponse("dev", "b".repeat(40)), response(200, exactRunJson()))
+        val c = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, t)
+        val head = c.branchHeadSha(repo, "dev")
+        assertEquals("b".repeat(40), head.sha)
+        val listing = c.exactWorkflowRuns(exactScope())
+        assertFalse(listing.truncated)
+        assertEquals(BuildCorrelation.Queued(listing.runs.single()), ExactBuildCorrelator.select(exactScope(), listing))
+        val request = t.requests.last()
+        assertEquals("GET", request.method)
+        assertTrue(request.url.contains("/actions/workflows/android.yml/runs?"))
+        assertTrue(request.url.contains("branch=dev"))
+        assertTrue(request.url.contains("head_sha=${"b".repeat(40)}"))
+        assertTrue(request.url.contains("event=push"))
+        assertNull(request.body)
+    }
+
+    @Test fun exactCorrelatorRejectsStaleShaForkWrongWorkflowAndPriorRun() {
+        val scope = exactScope(prior = setOf(501))
+        for (row in listOf(
+            exactRunJson(sha = "c".repeat(40)),
+            exactRunJson(headRepo = "fork/app"),
+            exactRunJson(path = ".github/workflows/other.yml@refs/heads/dev"),
+            exactRunJson(event = "workflow_dispatch"),
+        )) {
+            val c = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, row)))
+            assertTrue(ExactBuildCorrelator.select(scope, c.exactWorkflowRuns(scope)) is BuildCorrelation.Awaiting)
+        }
+        val prior = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, exactRunJson())))
+        assertTrue(ExactBuildCorrelator.select(scope, prior.exactWorkflowRuns(scope)) is BuildCorrelation.Awaiting)
+    }
+
+    @Test fun exactCorrelatorRefusesDuplicatesAndDoesNotTreatUnknownOrIncompleteAsSuccess() {
+        val scope = exactScope()
+        val row = exactRunJson().substringAfter("\"workflow_runs\":[").substringBeforeLast("]}")
+        val duplicatePage = """{"total_count":2,"workflow_runs":[$row,$row]}"""
+        val duplicateClient = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, duplicatePage)))
+        assertTrue(ExactBuildCorrelator.select(scope, duplicateClient.exactWorkflowRuns(scope)) is BuildCorrelation.Ambiguous)
+
+        val unknownClient = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, exactRunJson(status = "mystery", conclusion = "success"))))
+        assertTrue(ExactBuildCorrelator.select(scope, unknownClient.exactWorkflowRuns(scope)) is BuildCorrelation.UnknownOrIncomplete)
+        val incompleteClient = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, exactRunJson(status = "completed"))))
+        assertTrue(ExactBuildCorrelator.select(scope, incompleteClient.exactWorkflowRuns(scope)) is BuildCorrelation.UnknownOrIncomplete)
+        val waitingClient = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, exactRunJson(status = "waiting"))))
+        assertTrue(ExactBuildCorrelator.select(scope, waitingClient.exactWorkflowRuns(scope)) is BuildCorrelation.Waiting)
+        val runningClient = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, exactRunJson(status = "in_progress"))))
+        assertTrue(ExactBuildCorrelator.select(scope, runningClient.exactWorkflowRuns(scope)) is BuildCorrelation.InProgress)
+        val completedClient = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, exactRunJson(status = "completed", conclusion = "success"))))
+        assertTrue(ExactBuildCorrelator.select(scope, completedClient.exactWorkflowRuns(scope)) is BuildCorrelation.Succeeded)
+    }
+
+    @Test fun exactRunApiRejectsFractionalIdentityAndReportsBoundedListing() {
+        val scope = exactScope()
+        val fractional = exactRunJson().replace("\"id\":501", "\"id\":501.5")
+        val bad = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(response(200, fractional)))
+        assertTrue(runCatching { bad.exactWorkflowRuns(scope) }.isFailure)
+
+        val runPage = exactRunJson().replace("\"total_count\":1", "\"total_count\":9")
+        val bounded = GitHubClient(GitHubTokenProvider { "ghp_abcdefghijklmnopqrstuvwxyz123456" }, FakeTransport(
+            response(200, runPage), response(200, runPage)
+        )).exactWorkflowRuns(scope, maxPages = 2, perPage = 1)
+        assertTrue(bounded.truncated)
+    }
+    @Test fun exactRunAcceptsCanonicalBranchSuffixAndRejectsUnknownConclusion() {
+        val scope=exactScope()
+        val path=".github/workflows/android.yml@dev"
+        val client=GitHubClient(GitHubTokenProvider{"ghp_abcdefghijklmnopqrstuvwxyz123456"},FakeTransport(
+            response(200,exactRunJson(path=path,status="completed",conclusion="success")),
+            response(200,exactRunJson(path=path,status="completed",conclusion="mystery"))
+        ))
+        assertTrue(ExactBuildCorrelator.select(scope,client.exactWorkflowRuns(scope)) is BuildCorrelation.Succeeded)
+        assertTrue(ExactBuildCorrelator.select(scope,client.exactWorkflowRuns(scope)) is BuildCorrelation.UnknownOrIncomplete)
+    }
 }

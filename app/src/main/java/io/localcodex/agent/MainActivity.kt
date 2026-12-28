@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.os.Build
 import android.app.ActivityManager
 import io.localcodex.agent.accessibility.VisibleScreenPreviewService
+import io.localcodex.agent.accessibility.LaunchableApplications
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -30,6 +31,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
+    private val launchableApps by lazy { LaunchableApplications(this) }
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var state by mutableStateOf(AgentUiState())
     private var job: Job? = null
@@ -173,8 +175,12 @@ class MainActivity : ComponentActivity() {
                     onPageChange = { state = state.copy(page = it); if(it==AgentPage.Logs) refreshVerifiedReceipts() },
                     onDraftChange = { state = state.copy(draft = it) },
                     onCopy = { message ->
-                        val clipboard=getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Ответ",message.text))
+                        val copied=runCatching {
+                            val clipboard=getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Ответ",message.text))
+                        }.isSuccess
+                        state=state.copy(copiedMessageId=if(copied) message.id else null)
+                        if(!copied) android.widget.Toast.makeText(this@MainActivity,"Не удалось скопировать ответ",android.widget.Toast.LENGTH_SHORT).show()
                     },
                     onVoiceInput = { startVoiceInput() },
                     onSend = { send(it) },
@@ -203,18 +209,19 @@ class MainActivity : ComponentActivity() {
                     onGitHubAgentEnabled = { enabled -> if(!state.busy && !state.embeddedLoading && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
                     onGitHubConnect = { credential -> connectGithub(credential) },
                     onGitHubTest = { connectGithub(null) },
-                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubOverview=null,githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
-                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubOverview=null,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null); githubRuns() } },
+                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubOverview=null,githubExactBuild=null,githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
+                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubOverview=null,githubExactBuild=null,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubJobs=emptyList(),githubJobsStatus=null,githubJobLog=null,githubJobLogId=null); githubRuns() } },
                     onGitHubRefreshRuns = { githubRuns() },
                     onGitHubOverview = { githubOverview() },
+                    onGitHubExactBuild = { githubExactBuild() },
                     onGitHubFilePathChange = { state = state.copy(githubFilePath=it,githubFileText=null) },
                     onGitHubReadFile = { githubFile() },
-                    onGitHubBaseBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubOverview=null,githubBaseBranch=it) },
-                    onGitHubDevBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubOverview=null,githubDevBranch=it,githubOldContent=null,githubNewContent="") },
+                    onGitHubBaseBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubOverview=null,githubExactBuild=null,githubBaseBranch=it) },
+                    onGitHubDevBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubOverview=null,githubExactBuild=null,githubDevBranch=it,githubOldContent=null,githubNewContent="") },
                     onGitHubEditPathChange = { state = state.copy(githubEditPath=it,githubOldContent=null,githubNewContent="") },
                     onGitHubNewContentChange = { state = state.copy(githubNewContent=it) },
                     onGitHubCommitMessageChange = { state = state.copy(githubCommitMessage=it) },
-                    onGitHubWorkflowChange = { state = state.copy(githubWorkflow=it) },
+                    onGitHubWorkflowChange = { state = state.copy(githubWorkflow=it,githubExactBuild=null) },
                     onGitHubDispatchRefChange = { state = state.copy(githubDispatchRef=it) },
                     onGitHubPrepareBranch = { prepareGithubBranch() },
                     onGitHubLoadEditFile = { loadEditFile() },
@@ -225,8 +232,26 @@ class MainActivity : ComponentActivity() {
                     onGitHubJobLog = { row -> githubJobLog(row.id) },
                     onGitHubClearJobLog = { state=state.copy(githubJobLog=null,githubJobLogId=null) },
                     onOpenAccessibilitySettings = { VisibleScreenPreviewService.openAccessibilitySettings(this@MainActivity) },
-                    onScreenPackageChange = { VisibleScreenPreviewService.clearSelection(); state = state.copy(screenPackage=it,screenPreview=null,screenStatus="Предпросмотр не подготовлен") },
-                    onPrepareScreenPreview = { val ok = VisibleScreenPreviewService.prepareManualPreview(state.screenPackage.trim()); state = state.copy(screenStatus=if(ok) "Откройте выбранное приложение и нажмите системную кнопку специальных возможностей в течение 60 сек." else "Сервис недоступен либо выбранное приложение не разрешено.",screenPreview=null) },
+                    onScreenAppsRefresh = { refreshScreenApps() },
+                    onScreenAppSelect = { app ->
+                        if(!state.busy && !state.githubBusy && state.screenApps.contains(app)) {
+                            VisibleScreenPreviewService.clearSelection()
+                            state=state.copy(screenSelectedApp=app,screenPackage=app.packageName,screenPreview=null,screenStatus="Приложение выбрано. Открывайте его только явной кнопкой.")
+                        }
+                    },
+                    onOpenSelectedApp = {
+                        if(!state.busy && !state.githubBusy && state.confirmation==null) {
+                            val selected=state.screenSelectedApp
+                            val ok=selected!=null && state.screenApps.contains(selected) && launchableApps.launch(selected)
+                            if(!ok) VisibleScreenPreviewService.clearSelection()
+                            state=state.copy(screenStatus=if(ok) "Открыто выбранное приложение." else "Не удалось открыть выбранное приложение; обновите список.")
+                        }
+                    },
+                    onPrepareScreenPreview = {
+                        val selected=state.screenSelectedApp
+                        val ok=selected!=null && state.screenApps.contains(selected) && VisibleScreenPreviewService.prepareManualPreview(selected.packageName)
+                        state=state.copy(screenStatus=if(ok) "Откройте выбранное приложение и нажмите системную кнопку специальных возможностей в течение 60 сек." else "Сервис или системная кнопка недоступны; проверьте настройки Android и выбранное приложение.",screenPreview=null)
+                    },
                     onConsumeScreenPreview = { val p = VisibleScreenPreviewService.consumePreview(); state = state.copy(screenPreview=p?.lines?.joinToString("\n"), screenStatus=if(p==null) "Нет доступного снимка. Повторите ручную подготовку." else "Получен локальный предпросмотр ${p.packageName}; не отправляется модели.") },
                     onClearScreenPreview = { VisibleScreenPreviewService.clearSelection(); state=state.copy(screenPreview=null,screenStatus="Предпросмотр очищен") },
                     onClearChat = { clearChat() },
@@ -397,6 +422,20 @@ class MainActivity : ComponentActivity() {
             state=state.copy(githubBusy=false,githubOverview=result)
         }
     }
+    private fun githubExactBuild() {
+        val repo = selectedRepo() ?: return
+        val branch=state.githubDevBranch.trim(); val workflow=state.githubWorkflow.trim()
+        if(state.githubBusy || state.busy || state.confirmation!=null || branch.isBlank() || branch.lowercase() in setOf("main","master") ||
+            !workflow.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml"))) return
+        state=state.copy(githubBusy=true,githubExactBuild=null)
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){runCatching{GitHubScopedTools(GitHubClient(githubTokens),repo,branch,selectedWorkflow=workflow).buildStatus()}}
+            if(selectedRepo()!=repo || state.githubDevBranch.trim()!=branch || state.githubWorkflow.trim()!=workflow) {
+                state=state.copy(githubBusy=false);return@launch
+            }
+            state=state.copy(githubBusy=false,githubExactBuild=result.getOrDefault("Не удалось проверить точную сборку."))
+        }
+    }
     private fun githubFile() {
         val repo=selectedRepo() ?: return
         val path=state.githubFilePath.trim()
@@ -405,6 +444,18 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             val result=withContext(Dispatchers.IO) { runCatching { GitHubClient(githubTokens).file(repo,path).bytes.toString(Charsets.UTF_8).take(20000) } }
             state=state.copy(githubBusy=false,githubFileText=result.getOrNull(),githubStatus=if(result.isSuccess) "Файл прочитан" else "Ошибка чтения файла")
+        }
+    }
+    private fun refreshScreenApps() {
+        if(state.busy || state.githubBusy || state.screenAppsBusy || state.confirmation!=null) return
+        state=state.copy(screenAppsBusy=true)
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){runCatching{launchableApps.list()}}
+            val rows=result.getOrDefault(emptyList())
+            val selected=state.screenSelectedApp?.takeIf{it in rows}
+            if(selected==null) VisibleScreenPreviewService.clearSelection()
+            state=state.copy(screenAppsBusy=false,screenApps=rows,screenSelectedApp=selected,screenPackage=selected?.packageName.orEmpty(),
+                screenStatus=if(result.isSuccess) "Выберите приложение из доступных в Android." else "Не удалось прочитать список приложений.")
         }
     }
     private fun refreshWorkspace() {
@@ -577,7 +628,7 @@ class MainActivity : ComponentActivity() {
     private fun run(text: String, c: ChatClient, history: List<ChatMessage>) {
         val repo=selectedRepo()
         val adapter = if(state.githubAgentEnabled && state.githubLogin!=null && repo!=null) {
-            runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim(),state.githubBaseBranch.trim()) }.getOrNull()
+            runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim(),state.githubBaseBranch.trim(),state.githubWorkflow.trim()) }.getOrNull()
         } else null
         val taskId=UUID.randomUUID().toString()
         val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter,receiptTaskId=taskId,receiptSink={receiptJournal.record(it)},terminal=safeTerminal)

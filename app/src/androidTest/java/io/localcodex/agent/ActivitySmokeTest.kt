@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 
@@ -23,7 +24,43 @@ import org.junit.Test
 class ActivitySmokeTest {
     @get:Rule val ui = createEmptyComposeRule()
 
-    @Test fun writeConfirmCopyAndRestart() {
+    @Before fun resetSyntheticSession() {
+        val c=InstrumentationRegistry.getInstrumentation().targetContext
+        require(c.packageName.endsWith(".smoke")) {"Instrumented tests must use the isolated emulator package"}
+        io.localcodex.agent.session.SessionStore(java.io.File(c.noBackupFilesDir,"local-agent-session")).clear()
+        java.io.File(c.noBackupFilesDir,"verified-action-receipts.json").delete()
+        java.io.File(c.filesDir,"workspace/ui-smoke.txt").delete()
+        c.getSharedPreferences("settings",Context.MODE_PRIVATE).edit().clear().commit()
+    }
+
+    @Test fun copyResponseFromFreshChat() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val fixture="Синтетический ответ для проверки копирования"
+        val store=io.localcodex.agent.session.SessionStore(java.io.File(context.noBackupFilesDir,"local-agent-session"))
+        store.appendChat(io.localcodex.agent.session.SessionRole.USER,"Проверка")
+        store.appendChat(io.localcodex.agent.session.SessionRole.ASSISTANT,fixture)
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val matcher=hasTestTag("copy_answer") and hasAnyAncestor(hasTestTag("chat_bubble") and hasAnyDescendant(hasText(fixture)))
+            ui.waitUntil(15000){runCatching{ui.onNode(matcher).assertIsDisplayed();true}.getOrDefault(false)}
+            ui.waitUntil(10000) {var focus=false;scenario.onActivity{focus=it.hasWindowFocus()};focus}
+            ui.onNode(matcher).performTouchInput{click()}
+            ui.waitUntil(5000){ui.onAllNodesWithText("Скопировано").fetchSemanticsNodes().isNotEmpty()}
+            val observed=java.util.concurrent.atomic.AtomicReference<String?>()
+            ui.waitUntil(10000){
+                scenario.onActivity{ activity ->
+                    if(activity.hasWindowFocus()) {
+                        val clipboard=activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        observed.set(clipboard.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString())
+                    }
+                }
+                observed.get()==fixture
+            }
+            assertEquals(fixture,observed.get())
+            screenshot(context,"chat-copy")
+        }
+    }
+
+    @Test fun writeConfirmAndRestart() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val calls = AtomicInteger()
@@ -123,29 +160,11 @@ class ActivitySmokeTest {
                 val answerNode=ui.onNodeWithText(answer)
                 val autoVisible=runCatching { ui.waitUntil(5000) { runCatching {answerNode.assertIsDisplayed();true}.getOrDefault(false) };true }.getOrDefault(false)
                 if(!autoVisible) {
-                    android.util.Log.i("ActivitySmokeTest","Auto follow not observed; scrolling to reply for copy check")
+                    android.util.Log.i("ActivitySmokeTest","Auto follow not observed; scrolling to reply for visibility check")
                     ui.onNodeWithTag("chat_messages").performScrollToNode(hasText(answer))
                 }
                 answerNode.assertIsDisplayed()
-                val copyMatcher=hasTestTag("copy_answer") and hasAnyAncestor(hasTestTag("chat_bubble") and hasAnyDescendant(hasText(answer)))
-                val copy = ui.onNode(copyMatcher)
-                if(!runCatching {copy.assertIsDisplayed();true}.getOrDefault(false)) ui.onNodeWithTag("chat_messages").performScrollToNode(copyMatcher)
-                ui.waitUntil(5000) { runCatching {ui.onNode(copyMatcher).assertIsDisplayed();true}.getOrDefault(false) }
-                // Activate the exact currently displayed response button via its real semantics
-                // action (same onClick handler as a tap). Taking a screenshot first can cause
-                // an IME/layout transition and invalidate the lazy item under the test.
-                copy.assertIsDisplayed().performClick()
-                ui.waitForIdle()
-                ui.waitUntil(10000) {
-                    var copied = false
-                    scenario.onActivity { activity ->
-                        if(activity.hasWindowFocus()) {
-                            val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            copied = clipboard.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString() == answer
-                        }
-                    }
-                    copied
-                }
+                // Clipboard behavior is verified in a separate real UI test without IME/dialog transitions.
                 screenshot(context, "chat-answer")
                 assertEquals(2,calls.get())
                 assertNull(error.get())

@@ -1,5 +1,7 @@
 package io.localcodex.agent.ui
 
+import io.localcodex.agent.accessibility.LaunchableApplication
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -104,6 +106,7 @@ data class AgentUiState(
     val page: AgentPage = AgentPage.Chat,
     val messages: List<AgentChatMessage> = emptyList(),
     val draft: String = "",
+    val copiedMessageId:String? = null,
     val busy: Boolean = false,
     val paused: Boolean = false,
     val pauseAvailable: Boolean = false,
@@ -145,6 +148,7 @@ data class AgentUiState(
     val githubLogin: String? = null,
     val githubStatus: String = "GitHub не проверен",
     val githubOverview: String? = null,
+    val githubExactBuild: String? = null,
     val githubRepos: List<AgentGitHubRepo> = emptyList(),
     val githubSelectedRepo: String? = null,
     val githubRuns: List<AgentGitHubRun> = emptyList(),
@@ -168,6 +172,9 @@ data class AgentUiState(
     val deviceDetails: List<String> = emptyList(),
     val screenStatus: String = "Предпросмотр не подготовлен",
     val screenPackage: String = "",
+    val screenApps: List<LaunchableApplication> = emptyList(),
+    val screenAppsBusy: Boolean = false,
+    val screenSelectedApp: LaunchableApplication? = null,
     val screenPreview: String? = null,
     val workspaceFiles: List<AgentWorkspaceFile> = emptyList(),
     val workspaceSelectedPath: String? = null,
@@ -213,6 +220,7 @@ data class AgentScreenActions(
     val onGitHubSelectRepo: (AgentGitHubRepo) -> Unit = {},
     val onGitHubRefreshRuns: () -> Unit = {},
     val onGitHubOverview: () -> Unit = {},
+    val onGitHubExactBuild: () -> Unit = {},
     val onGitHubFilePathChange: (String) -> Unit = {},
     val onGitHubReadFile: () -> Unit = {},
     val onGitHubBaseBranchChange: (String) -> Unit = {},
@@ -231,7 +239,9 @@ data class AgentScreenActions(
     val onGitHubJobLog: (AgentGitHubJob) -> Unit = {},
     val onGitHubClearJobLog: () -> Unit = {},
     val onOpenAccessibilitySettings: () -> Unit = {},
-    val onScreenPackageChange: (String) -> Unit = {},
+    val onScreenAppsRefresh: () -> Unit = {},
+    val onScreenAppSelect: (LaunchableApplication) -> Unit = {},
+    val onOpenSelectedApp: () -> Unit = {},
     val onPrepareScreenPreview: () -> Unit = {},
     val onConsumeScreenPreview: () -> Unit = {},
     val onClearScreenPreview: () -> Unit = {},
@@ -390,7 +400,7 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 message.timeLabel?.let { Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                                 Spacer(Modifier.weight(1f))
-                                if (!message.fromUser) TextButton(onClick = { actions.onCopy(message) }, modifier=Modifier.testTag("copy_answer").semantics{contentDescription="Копировать ответ"}) { Text("Копировать") }
+                                if (!message.fromUser) TextButton(onClick = { actions.onCopy(message) }, modifier=Modifier.testTag("copy_answer").semantics{contentDescription="Копировать ответ"}) { Text(if(state.copiedMessageId==message.id) "Скопировано" else "Копировать") }
                             }
                         }
                     }
@@ -793,6 +803,10 @@ private fun GitHubPage(state: AgentUiState, actions: AgentScreenActions) {
                 }
                 Text("Модель может читать указанный репозиторий и предложить коммит. Любой сетевой запрос записи требует отдельного подтверждения.", style=MaterialTheme.typography.bodySmall)
                 GitHubManualEditor(state, actions)
+                OutlinedButton(onClick=actions.onGitHubExactBuild,enabled=!state.githubBusy && !state.busy && state.confirmation==null &&
+                    state.githubDevBranch.isNotBlank() && state.githubDevBranch.lowercase() !in setOf("main","master") &&
+                    state.githubWorkflow.trim().matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml"))) { Text("Проверить push-сборку текущего SHA") }
+                state.githubExactBuild?.let { result -> Text(result,style=MaterialTheme.typography.bodySmall) }
                 Divider()
                 Text("Чтение файла", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 OutlinedTextField(
@@ -906,7 +920,8 @@ private fun WorkspacePage(state: AgentUiState, actions: AgentScreenActions) {
 
 @Composable
 private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
-    val validPackage = state.screenPackage.trim().matches(Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+"))
+    val validPackage = state.screenSelectedApp!=null && state.screenSelectedApp in state.screenApps
+    var pickerOpen by remember { mutableStateOf(false) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp),
@@ -930,14 +945,20 @@ private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("1. Укажите точное имя пакета приложения", fontWeight = FontWeight.SemiBold)
-                    OutlinedTextField(
-                        value = state.screenPackage, onValueChange = actions.onScreenPackageChange,
-                        modifier = Modifier.fillMaxWidth(), singleLine = true,
-                        label = { Text("Имя пакета") }, placeholder = { Text("com.example.app") },
-                        isError = state.screenPackage.isNotBlank() && !validPackage
-                    )
-                    Button(onClick = actions.onPrepareScreenPreview, enabled = validPackage && !state.busy) { Text("Разрешить предпросмотр на 60 секунд") }
+                    Text("1. Выберите установленное приложение", fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(onClick=actions.onScreenAppsRefresh, enabled=!state.screenAppsBusy && !state.busy && !state.githubBusy) { Text(if(state.screenAppsBusy) "Загрузка…" else "Обновить список приложений") }
+                    Box {
+                        Button(onClick={pickerOpen=true},enabled=state.screenApps.isNotEmpty() && !state.busy && !state.githubBusy) { Text(state.screenSelectedApp?.label ?: "Выбрать приложение") }
+                        DropdownMenu(expanded=pickerOpen,onDismissRequest={pickerOpen=false},modifier=Modifier.heightIn(max=320.dp)) {
+                            state.screenApps.forEach { app ->
+                                DropdownMenuItem(text={Column {Text(app.label);Text(app.packageName,style=MaterialTheme.typography.labelSmall)}} ,
+                                    onClick={pickerOpen=false;actions.onScreenAppSelect(app)})
+                            }
+                        }
+                    }
+                    state.screenSelectedApp?.let { Text(it.packageName,style=MaterialTheme.typography.bodySmall) }
+                    OutlinedButton(onClick=actions.onOpenSelectedApp,enabled=validPackage && !state.busy && !state.githubBusy && state.confirmation==null) { Text("Открыть выбранное приложение") }
+                    Button(onClick = actions.onPrepareScreenPreview, enabled = validPackage && !state.busy && !state.githubBusy && state.confirmation==null) { Text("Разрешить предпросмотр на 60 секунд") }
                     Text("2. В течение 60 секунд откройте именно это приложение и вручную нажмите системную кнопку специальных возможностей. При необходимости сначала назначьте Local Codex на эту кнопку в настройках Android.")
                     Text("3. Вернитесь сюда, чтобы получить одно сохранённое представление текста (не позднее 120 секунд).")
                     Button(onClick = actions.onConsumeScreenPreview) { Text("Показать полученный текст") }

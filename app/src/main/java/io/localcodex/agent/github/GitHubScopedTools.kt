@@ -15,6 +15,7 @@ class GitHubScopedTools(
     private val repo: RepoRef,
     private val branch: String,
     private val baseBranch: String? = null,
+    private val selectedWorkflow:String? = null,
 ) : ScopedAgentTools {
     init { require(branch.isNotBlank() && branch.lowercase() !in setOf("main","master")) }
 
@@ -74,6 +75,28 @@ class GitHubScopedTools(
         val rows=result.files.joinToString("\n") { "${it.status}: ${it.path}" }
         return boundedStatus("Selected branch vs selected base: ${result.status}; ahead ${result.aheadBy}, behind ${result.behindBy}\n"+
             rows + if(result.truncated) "\n[Some files omitted]" else "")
+    }
+    /** Exact push-run for a user-selected workflow and current development HEAD; no dispatch. */
+    override fun buildStatus():String {
+        val workflow=selectedWorkflow?.trim()?.takeIf{it.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml"))}
+            ?: return "Select a workflow file (such as android.yml) first."
+        val head=client.branchHeadSha(repo,branch)
+        val scope=BuildRunScope(repo,branch,head.sha,".github/workflows/$workflow","push",java.time.Instant.EPOCH)
+        val result=ExactBuildCorrelator.select(scope,client.exactWorkflowRuns(scope))
+        val label=when(result){
+            is BuildCorrelation.Queued -> "Run #${result.run.id}, attempt ${result.run.attempt}: queued"
+            is BuildCorrelation.Waiting -> "Run #${result.run.id}, attempt ${result.run.attempt}: waiting"
+            is BuildCorrelation.InProgress -> "Run #${result.run.id}, attempt ${result.run.attempt}: in progress"
+            is BuildCorrelation.Succeeded -> "Run #${result.run.id}, attempt ${result.run.attempt}: completed successfully"
+            is BuildCorrelation.Failed -> "Run #${result.run.id}, attempt ${result.run.attempt}: completed without success"
+            is BuildCorrelation.UnknownOrIncomplete -> "Run #${result.run.id}, attempt ${result.run.attempt}: unknown or incomplete"
+            is BuildCorrelation.Awaiting -> if(result.truncated) "Search incomplete, no confirmed matching run." else "No matching push run yet."
+            is BuildCorrelation.Ambiguous -> "Multiple or incomplete run matches; do not assume a result."
+        }
+        // The branch may have moved during polling. Report which SHA was checked regardless.
+        val current=client.branchHeadSha(repo,branch)
+        return boundedStatus("Selected workflow: $workflow\nChecked SHA: ${head.sha}\n$label"+
+            if(current.sha!=head.sha) "\nBranch has moved; result is for earlier SHA." else "")
     }
     override fun read(path: String): String {
         checkPath(path, mutation = false)

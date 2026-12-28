@@ -255,6 +255,100 @@ class GitHubClient(
         return null
     }
 
+    /** Read-only exact branch head, with the requested ref echoed and validated by GitHub. */
+    fun branchHeadSha(repo: RepoRef, branch: String): BranchHeadSha {
+        validateRepo(repo); validateBranch(branch)
+        val result = getJson(repoPath(repo, "/git/ref/heads/${encPath(branch)}")).asObject()
+        require(result.requiredString("ref") == "refs/heads/$branch") { "Wrong branch returned" }
+        val obj = result.getValue("object").asObject()
+        require(obj.requiredString("type") == "commit") { "Branch is not a commit" }
+        val sha = obj.requiredString("sha")
+        require(sha.matches(Regex("[0-9a-f]{40}"))) { "Invalid GitHub branch SHA" }
+        return BranchHeadSha(repo, branch, sha)
+    }
+
+    /**
+     * Bounded, read-only exact workflow run listing. Filters are sent to the Actions endpoint, then
+     * every candidate is checked again locally; mismatching/fork rows are discarded, never trusted.
+     * A truncated listing is reported and must not be interpreted as a complete search.
+     */
+    fun exactWorkflowRuns(scope: BuildRunScope, maxPages: Int = 3, perPage: Int = 50): ExactWorkflowRunListing {
+        validateRepo(scope.repo); validateBranch(scope.branch); validateWorkflowPath(scope.workflow)
+        require(scope.headSha.matches(Regex("[0-9a-f]{40}"))) { "Invalid expected head SHA" }
+        require(scope.event.matches(Regex("[a-z_]{1,32}"))) { "Invalid workflow event" }
+        require(maxPages in 1..5 && perPage in 1..100) { "Pagination exceeds safe bound" }
+        val all = mutableListOf<ExactWorkflowRun>()
+        var page = 1
+        var mayHaveMore = false
+        while (page <= maxPages) {
+            val query = "/actions/workflows/${encPath(scope.workflow.substringAfterLast('/'))}/runs" +
+                "?branch=${encQuery(scope.branch)}&head_sha=${encQuery(scope.headSha)}&event=${encQuery(scope.event)}&per_page=$perPage&page=$page"
+            val root = getJson(repoPath(scope.repo, query)).asObject()
+            val values = root["workflow_runs"] as? JsonValue.Arr ?: error("Invalid workflow run page")
+            require(values.values.size <= perPage) { "Workflow run page exceeds requested bound" }
+            values.values.forEach { raw ->
+                val r = raw.asObject()
+                val rawHeadRepo = (r["head_repository"] as? JsonValue.Obj)?.fields?.optionalString("full_name") ?: return@forEach
+                val rawBaseRepo = (r["repository"] as? JsonValue.Obj)?.fields?.optionalString("full_name") ?: return@forEach
+                val rawPath = r.optionalString("path") ?: return@forEach
+                if (!rawHeadRepo.equals(scope.repo.fullName(),ignoreCase=true) || !rawBaseRepo.equals(scope.repo.fullName(),ignoreCase=true) ||
+                    r.optionalString("head_branch")!=scope.branch || r.optionalString("head_sha")!=scope.headSha ||
+                    r.optionalString("event")!=scope.event || !workflowPathMatches(rawPath,scope.workflow,scope.branch)) return@forEach
+                val id = exactInteger(r, "id"); require(validId(id)) { "Invalid workflow run ID" }
+                val attempt = exactInteger(r, "run_attempt"); require(attempt in 1..1000000) { "Invalid workflow run attempt" }
+                val created = r.requiredString("created_at").also { java.time.Instant.parse(it) }
+                val updated = r.requiredString("updated_at").also { java.time.Instant.parse(it) }
+                require(!java.time.Instant.parse(updated).isBefore(java.time.Instant.parse(created))) { "Workflow update precedes creation" }
+                val headRepo = r.getValue("head_repository").asObject().requiredString("full_name")
+                val baseRepo = r.getValue("repository").asObject().requiredString("full_name")
+                val path = r.requiredString("path")
+                val candidate = ExactWorkflowRun(
+                    repo = scope.repo,
+                    id = id,
+                    attempt = attempt,
+                    branch = r.requiredString("head_branch"),
+                    headSha = r.requiredString("head_sha"),
+                    workflowPath = path,
+                    event = r.requiredString("event"),
+                    status = r.optionalString("status") ?: "unknown",
+                    conclusion = r.optionalString("conclusion"),
+                    createdAt = created,
+                    updatedAt = updated,
+                    headRepository = headRepo,
+                )
+                val baseMatches = baseRepo.equals(scope.repo.fullName(), ignoreCase = true)
+                val workflowMatches = workflowPathMatches(path, scope.workflow, scope.branch)
+                if (headRepo.equals(scope.repo.fullName(), ignoreCase = true) && baseMatches &&
+                    candidate.branch == scope.branch && candidate.headSha == scope.headSha &&
+                    candidate.event == scope.event && workflowMatches &&
+                    !java.time.Instant.parse(created).isBefore(scope.notBefore)) {
+                    all += candidate
+                }
+            }
+            val total = exactInteger(root, "total_count")
+            val seen = (page - 1L) * perPage + values.values.size
+            mayHaveMore = total > seen || values.values.size == perPage
+            if (!mayHaveMore) break
+            page++
+        }
+        return ExactWorkflowRunListing(all.toList(), truncated = page > maxPages && mayHaveMore)
+    }
+
+    private fun validateWorkflowPath(path: String) {
+        require(path.matches(Regex("\\.github/workflows/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml"))) {
+            "Expected one workflow file under .github/workflows"
+        }
+    }
+
+    private fun workflowPathMatches(actual: String, workflow: String, branch: String): Boolean =
+        actual == workflow || actual == "$workflow@refs/heads/$branch" || actual == "$workflow@$branch"
+
+    private fun exactInteger(fields: Map<String, JsonValue>, key: String): Long {
+        val n = (fields[key] as? JsonValue.Num)?.value ?: error("Missing numeric field $key")
+        require(n.isFinite() && n >= 0.0 && n <= 9_007_199_254_740_991.0 && n == n.toLong().toDouble()) { "Invalid integral field $key" }
+        return n.toLong()
+    }
+
     /** Read-only Actions diagnostics for an explicitly selected repository/run, latest attempt. */
     fun workflowJobs(repo: RepoRef, runId: Long, page: Int = 1, perPage: Int = 30): WorkflowJobPage {
         validateRepo(repo)

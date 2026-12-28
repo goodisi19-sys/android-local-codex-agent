@@ -36,3 +36,7 @@ This is an experimental Android agent, not a released or physically validated pr
 - 0.9 ARM build passed; repeated UI smoke found clipboard read null after reply, fixed host copy handler and targeted exact response button/foreground verification; emulator rerun required.
 - Added real allowlisted Toybox diagnostics using stdin, not a shell. Added compact prompt fallback on preflight only; preserve current request and verified results, output limit is partial.
 - Independent security review: fixed model-facing reads of disguised PEM/private-key documents (local and GitHub), invalid UTF-8/control data, bounded read; corrected invalid-plan repair message to preserve prior verified actions. 76/76 integrated host tests, Android CI pending.
+
+### 0.11 candidate (2026-12-28)
+- Visible Codex agents completed independent GitHub build correlation and safe Android navigation designs; implemented typed exact push-run read and direct user app chooser. No model app-launch access. 83/83 integrated host tests.
+- 0.10 real Toybox Android test passed twice, 99 unit tests and ARM APK builds passed. Clipboard check remained unstable after confirmation/IME; separate real restored-chat clipboard scenario now tests exact button and actual system clip, independent of write confirmation scenario. No claim until new instrumented test passes.

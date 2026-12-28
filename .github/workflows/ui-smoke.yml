@@ -62,12 +62,12 @@ jobs:
           adb install -r "$test_apk"
           mkdir -p "$RUNNER_TEMP/smoke"
           adb shell am instrument -w -r io.localcodex.agent.smoke.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/smoke/instrumentation.txt"
-          grep -Eq '^OK \(2 tests\)' "$RUNNER_TEMP/smoke/instrumentation.txt"
+          grep -Eq '^OK \(3 tests\)' "$RUNNER_TEMP/smoke/instrumentation.txt"
       - name: Capture logs and final UI
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/smoke"
-          for n in chat-before chat-keyboard chat-answer chat-failure; do
+          for n in chat-before chat-keyboard chat-answer chat-failure chat-copy; do
             adb exec-out run-as io.localcodex.agent.smoke cat "files/$n.png" > "$RUNNER_TEMP/smoke/$n.png" || rm -f "$RUNNER_TEMP/smoke/$n.png"
             test "$(head -c 4 "$RUNNER_TEMP/smoke/$n.png" | od -An -tx1 | tr -d ' \n')" = 89504e47 || rm -f "$RUNNER_TEMP/smoke/$n.png"
           done

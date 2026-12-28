@@ -58,7 +58,7 @@ class CoreTest {
             File(root, "a.txt").writeText("data")
             val result = BoundedAgentLoop(client, WorkspaceTools(root), maxSteps = 2).run("read")
             assertEquals(2, calls)
-            assertEquals(AgentTurn.Kind.ERROR, result.kind)
+            assertEquals(AgentTurn.Kind.PARTIAL, result.kind)
         } finally { root.deleteRecursively() }
     }
 

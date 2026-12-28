@@ -45,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.derivedStateOf
@@ -92,7 +93,7 @@ data class AgentGitHubRepo(val fullName: String, val detail: String)
 data class AgentGitHubArtifact(val id: String, val name: String, val detail: String)
 data class AgentGitHubRun(val id: String, val title: String, val status: String, val detail: String)
 data class AgentGitHubJob(val id: String, val name: String, val status: String, val detail: String, val failedSteps: List<String>)
-data class AgentConfirmation(val title: String, val explanation: String, val confirmLabel: String = "Подтвердить")
+data class AgentConfirmation(val id: String, val title: String, val explanation: String, val confirmLabel: String = "Подтвердить") { override fun toString() = "AgentConfirmation([redacted])" }
 
 /**
  * UI-only state. It deliberately presents exactly what the host supplies and makes no claims
@@ -108,6 +109,7 @@ data class AgentUiState(
     val activeTaskTitle: String? = null,
     val models: List<AgentModelRow> = emptyList(),
     val logs: List<AgentLogRow> = emptyList(),
+    val verifiedReceiptRows: List<AgentLogRow> = emptyList(),
     val tasks: List<AgentTaskRow> = emptyList(),
     val selectedTask: AgentTaskRow? = null,
     val confirmation: AgentConfirmation? = null,
@@ -179,8 +181,8 @@ data class AgentScreenActions(
     val onSend: (String) -> Unit = {},
     val onStop: () -> Unit = {},
     val onPauseResume: () -> Unit = {},
-    val onConfirm: () -> Unit = {},
-    val onReject: () -> Unit = {},
+    val onConfirm: (String) -> Unit = {},
+    val onReject: (String) -> Unit = {},
     val onThemeChange: (Boolean) -> Unit = {},
     val onCompactChange: (Boolean) -> Unit = {},
     val onCopy: (AgentChatMessage) -> Unit = {},
@@ -283,18 +285,19 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
             when (state.page) {
                 AgentPage.Chat -> ChatPage(state, actions, clipboard)
                 AgentPage.Tasks -> TasksPage(state.tasks, actions)
-                AgentPage.TaskDetails -> TaskDetailsPage(state.selectedTask, actions)
+                AgentPage.TaskDetails -> TaskDetailsPage(state.tasks.firstOrNull { it.id == state.selectedTask?.id }, actions)
                 AgentPage.Models -> ModelsPage(state, actions)
                 AgentPage.GitHub -> GitHubPage(state, actions)
                 AgentPage.Device -> DevicePage(state, actions)
                 AgentPage.Workspace -> WorkspacePage(state, actions)
-                AgentPage.Logs -> LogsPage(state.logs)
+                AgentPage.Logs -> LogsPage(state.logs,state.verifiedReceiptRows)
                 AgentPage.Settings -> SettingsPage(state, actions)
             }
         }
         state.confirmation?.let { confirmation ->
+            key(confirmation.id) {
             AlertDialog(
-                onDismissRequest = actions.onReject,
+                onDismissRequest = { actions.onReject(confirmation.id) },
                 title = { Text(confirmation.title) },
                 text = {
                     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
@@ -308,9 +311,10 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
                         if (reviewScroll.canScrollForward) Text("↓ Прокрутите для просмотра оставшегося текста", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                 },
-                confirmButton = { Button(onClick = actions.onConfirm) { Text(confirmation.confirmLabel) } },
-                dismissButton = { TextButton(onClick = actions.onReject) { Text("Отмена") } },
+                confirmButton = { Button(onClick = { actions.onConfirm(confirmation.id) }) { Text(confirmation.confirmLabel) } },
+                dismissButton = { TextButton(onClick = { actions.onReject(confirmation.id) }) { Text("Отмена") } },
             )
+            }
         }
     }
 }
@@ -633,9 +637,16 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
 }
 
 @Composable
-private fun LogsPage(logs: List<AgentLogRow>) {
-    if (logs.isEmpty()) EmptyPage("Журнал пуст", "Здесь будут отображаться реальные события приложения.")
+private fun LogsPage(logs: List<AgentLogRow>, receipts: List<AgentLogRow>) {
+    if (logs.isEmpty() && receipts.isEmpty()) EmptyPage("Журнал пуст", "Здесь будут отображаться реальные события приложения.")
     else LazyColumn(contentPadding = androidx.compose.foundation.layout.PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if(receipts.isNotEmpty()) {
+            item { Text("Сохранённые подтверждённые действия", style=MaterialTheme.typography.titleMedium) }
+            items(receipts.asReversed()) { row ->
+                Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) { Text(row.time,style=MaterialTheme.typography.labelSmall); Text(row.text,style=MaterialTheme.typography.bodyMedium) } }
+            }
+        }
+        if(logs.isNotEmpty()) item { Text("События текущего запуска",style=MaterialTheme.typography.titleMedium) }
         items(logs) { row ->
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {

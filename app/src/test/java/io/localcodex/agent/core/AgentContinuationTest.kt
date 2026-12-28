@@ -15,7 +15,7 @@ class AgentContinuationTest {
    val next=loop.confirmAndContinue(first.token)
    assertEquals(AgentTurn.Kind.NEEDS_CONFIRMATION,next.kind);assertEquals(listOf("Write complete: notes.txt"),next.verifiedActionResults)
    val second=next.confirmation!!;assertNotEquals(first.token,second.token);assertEquals("first",File(root,"notes.txt").readText());assertEquals(AgentTurn.Kind.ERROR,loop.confirmAndContinue(first.token).kind)
-   val final=loop.confirmAndContinue(second.token);assertEquals(AgentTurn.Kind.FINAL,final.kind);assertEquals("second",File(root,"notes.txt").readText());assertEquals(listOf("Patch complete: notes.txt"),final.verifiedActionResults);assertEquals(2,calls)
+   val final=loop.confirmAndContinue(second.token);assertEquals(AgentTurn.Kind.PARTIAL,final.kind);assertEquals("second",File(root,"notes.txt").readText());assertEquals(listOf("Patch complete: notes.txt"),final.verifiedActionResults);assertEquals(2,calls)
   } finally {root.deleteRecursively()}
  }
  @Test fun committedResultSurvivesFailureOrCancellation(){

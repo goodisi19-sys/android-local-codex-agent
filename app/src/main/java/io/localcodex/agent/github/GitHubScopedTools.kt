@@ -107,7 +107,12 @@ class GitHubScopedTools(
             error("Operation cancelled")
         }
         val result = client.executeApproved(preview.token, cancelled)
-        return "GitHub API подтвердил ${result.operation}" + (result.commitSha?.let { ", SHA: $it" } ?: "")
+        val target=when(preview){
+            is GitHubMutationPreview.Branch -> "ветка ${preview.branch}"
+            is GitHubMutationPreview.Commit -> "ветка ${preview.branch}, файл ${preview.path}"
+            is GitHubMutationPreview.Dispatch -> "ветка ${preview.branch}, workflow ${preview.workflow}"
+        }
+        return "GitHub API подтвердил ${result.operation}: ${repo.owner}/${repo.name}, $target" + (result.commitSha?.let { ", SHA: $it" } ?: "")
     }
 
     private fun checkPath(path: String, mutation: Boolean) {

@@ -36,6 +36,7 @@ class MainActivity : ComponentActivity() {
     private var stopped: AtomicBoolean? = null
     private var pauseFlag=AtomicBoolean(false)
     private var pending: Pending? = null
+    private var confirmationExpiryJob: Job? = null
     private lateinit var workspace: WorkspaceTools
     private lateinit var workspaceDir: File
     private var exportSource: File? = null
@@ -44,6 +45,7 @@ class MainActivity : ComponentActivity() {
     private var clearingChat = false
     private var exportTemp = false
     private lateinit var sessions: SessionStore
+    private lateinit var receiptJournal: VerifiedActionJournal
     private val sessionIO = Dispatchers.IO.limitedParallelism(1)
     private lateinit var modelStore: ModelStore
     private lateinit var routeStore: MeasuredRouteStore
@@ -127,6 +129,7 @@ class MainActivity : ComponentActivity() {
         workspaceDir = File(filesDir, "workspace").apply { mkdirs() }
         workspace = WorkspaceTools(workspaceDir)
         sessions = SessionStore(File(noBackupFilesDir, "local-agent-session"))
+        receiptJournal = VerifiedActionJournal(File(noBackupFilesDir,"verified-action-receipts.json"))
         modelStore = ModelStore(File(filesDir, "models"))
         routeStore=MeasuredRouteStore(applicationContext)
         githubTokens = AndroidKeystoreTokenStore(applicationContext)
@@ -140,6 +143,7 @@ class MainActivity : ComponentActivity() {
                 if(prior.recovered) append("Предыдущая задача была прервана. Никакие действия не возобновлены автоматически.",false)
             }
         }
+        refreshVerifiedReceipts()
         verifySelected()
         uiScope.launch {
             val other=ModelCatalog.models.filter{it.canLoad && it.id!=state.embeddedModelId}
@@ -152,14 +156,14 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme(colorScheme = if(state.darkTheme) darkColorScheme() else lightColorScheme()) {
                 AgentScreen(state, AgentScreenActions(
-                    onPageChange = { state = state.copy(page = it) },
+                    onPageChange = { state = state.copy(page = it); if(it==AgentPage.Logs) refreshVerifiedReceipts() },
                     onDraftChange = { state = state.copy(draft = it) },
                     onVoiceInput = { startVoiceInput() },
                     onSend = { send(it) },
                     onStop = { stop() },
                     onPauseResume = { if(state.busy && state.pauseAvailable) { val pause=!pauseFlag.get(); pauseFlag.set(pause); state=state.copy(paused=pause,activeTaskTitle=if(pause)"Пауза после текущего шага" else "Локальный запрос") } },
-                    onConfirm = { confirm() },
-                    onReject = { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; val rejected=pending; rejected?.let { it.loop.reject(it.token) }; pending = null; state = state.copy(confirmation = null,tasks=state.tasks.map{if(it.id==rejected?.taskId)it.copy(state="Отменена") else it}); checkpoint(TaskPhase.INTERRUPTED); append("Действие отменено.", false) },
+                    onConfirm = { id -> confirm(id) },
+                    onReject = { id -> rejectConfirmation(id) },
                     onThemeChange = { state = state.copy(darkTheme = it); prefs.edit().putBoolean("dark",it).apply() },
                     onCompactChange = { state = state.copy(compactBubbles = it) },
                     onTaskOpen = { state = state.copy(page = AgentPage.TaskDetails, selectedTask = it) },
@@ -270,7 +274,7 @@ class MainActivity : ComponentActivity() {
                 is GitHubMutationPreview.Commit -> "Ветка: ${p.branch}\nФайл: ${p.path}\nSHA ветки: ${p.branchHeadSha}\nBase SHA: ${p.baseSha ?: "новый файл"}\nСообщение: ${p.message}\nБыло:\n${p.oldContent ?: "(нет файла)"}\nСтанет:\n${p.content}"
                 is GitHubMutationPreview.Dispatch -> "Запустить ${p.workflow}\nВетка: ${p.branch}\nSHA: ${p.baseSha}"
             }
-            state=state.copy(confirmation=AgentConfirmation("Подтверждение действия GitHub","Репозиторий: ${p.repo.owner}/${p.repo.name}\n$detail"))
+            showConfirmation(AgentConfirmation(p.token,"Подтверждение действия GitHub","Репозиторий: ${p.repo.owner}/${p.repo.name}\n$detail"))
         }
     }
     private fun confirmGithub(p:GitHubMutationPreview) {
@@ -278,10 +282,24 @@ class MainActivity : ComponentActivity() {
         state=state.copy(confirmation=null,githubBusy=true,githubWriteStatus="Выполнение подтверждённого действия…")
         checkpoint(TaskPhase.RUNNING)
         uiScope.launch {
-            val r=withContext(Dispatchers.IO) { runCatching { githubMutations.executeApproved(p.token) }.getOrNull() }
-            state=state.copy(githubBusy=false,githubWriteStatus=r?.let {"Успешно: ${it.operation} ${it.commitSha.orEmpty()}"} ?: "GitHub отклонил действие или данные изменились. Подготовьте новое подтверждение.")
+            val (r,receiptFailed)=withContext(Dispatchers.IO) {
+                val verified=runCatching { githubMutations.executeApproved(p.token) }.getOrNull()
+                val receiptFailed=verified?.let {
+                    !runCatching {
+                        val scope=when(p) {
+                            is GitHubMutationPreview.Branch -> "ветка ${p.branch}"
+                            is GitHubMutationPreview.Commit -> "ветка ${p.branch}, файл ${p.path}"
+                            is GitHubMutationPreview.Dispatch -> "ветка ${p.branch}, workflow ${p.workflow}"
+                        }
+                        val result="GitHub API подтвердил ${it.operation}: ${p.repo.owner}/${p.repo.name}, $scope" + (it.commitSha?.let{sha -> ", SHA: $sha"} ?: "")
+                        receiptJournal.record(VerifiedActionReceipt("manual-github-${ReceiptPayload.opaqueActionId(p.token).take(16)}",ReceiptPayload.opaqueActionId(p.token),ReceiptPayload.safeResult(result),System.currentTimeMillis()))
+                    }.isSuccess
+                } ?: false
+                verified to receiptFailed
+            }
+            state=state.copy(githubBusy=false,githubWriteStatus=r?.let {"Успешно: ${it.operation} ${it.commitSha.orEmpty()}" + if(receiptFailed) " · результат не сохранился в журнале" else ""} ?: "GitHub отклонил действие или статус не подтверждён. Проверьте удалённое состояние перед повтором.")
             checkpoint(if(r!=null)TaskPhase.COMPLETED else TaskPhase.INTERRUPTED)
-            if(r!=null) githubRuns()
+            if(r!=null) { refreshVerifiedReceipts(); githubRuns() }
         }
     }
     private fun githubArtifacts(runId:String) {
@@ -442,6 +460,17 @@ class MainActivity : ComponentActivity() {
         }
         return LocalChatClient(url,state.modelId.trim())
     }
+    private fun refreshVerifiedReceipts() {
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){runCatching{receiptJournal.readAll()}}
+            if(result.isSuccess) {
+                val format=java.text.SimpleDateFormat("dd.MM HH:mm:ss",java.util.Locale.getDefault())
+                state=state.copy(verifiedReceiptRows=result.getOrThrow().map{ r -> AgentLogRow(format.format(java.util.Date(r.atEpochMs)),"ПОДТВЕРЖДЕНО",r.result) })
+            } else {
+                logEvent("ERROR","Не удалось прочитать сохранённый журнал подтверждённых действий. Не повторяйте операции без проверки.")
+            }
+        }
+    }
     private fun logEvent(level:String,text:String) {
         val time=java.text.SimpleDateFormat("HH:mm:ss",java.util.Locale.getDefault()).format(java.util.Date())
         state=state.copy(logs=(state.logs + AgentLogRow(time,level,SecretRedactor.redact(text))).takeLast(100))
@@ -501,8 +530,9 @@ class MainActivity : ComponentActivity() {
         val adapter = if(state.githubAgentEnabled && state.githubLogin!=null && repo!=null) {
             runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim()) }.getOrNull()
         } else null
-        val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter)
-        perform(loop) { cancel -> loop.run(text, cancelled=cancel::get,history=history,paused=pauseFlag::get) }
+        val taskId=UUID.randomUUID().toString()
+        val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter,receiptTaskId=taskId,receiptSink={receiptJournal.record(it)})
+        perform(loop,resumeTaskId=taskId) { cancel -> loop.run(text, cancelled=cancel::get,history=history,paused=pauseFlag::get) }
     }
     private fun perform(loop: BoundedAgentLoop, allowPause:Boolean=true, resumeTaskId:String?=null, action: (AtomicBoolean) -> AgentTurn) {
         val cancel = AtomicBoolean(false)
@@ -521,6 +551,8 @@ class MainActivity : ComponentActivity() {
             }
             stopTask?.join()
             for(verified in result.verifiedActionResults) { append("Подтверждённый результат: $verified",false); logEvent("INFO","Подтверждённое действие завершено") }
+            if(result.verifiedActionResults.isNotEmpty()) refreshVerifiedReceipts()
+            if(result.receiptPersistenceFailed) append("Действие выполнено, но постоянный журнал не сохранился. Проверьте результат перед повтором.", false)
             if(omni?.isAlive()==false) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}}; state=state.copy(embeddedReady=false,embeddedStatus="Процесс Omni остановлен; загрузите модель снова") }
             if (cancel.get()) {
                 result.confirmation?.let { loop.reject(it.token) }
@@ -530,7 +562,7 @@ class MainActivity : ComponentActivity() {
                 append("Задача остановлена. Если запись уже завершилась до остановки, она сохранена.",false)
                 return@launch
             }
-            state = state.copy(busy=false,paused=false,pauseAvailable=false,activeTaskTitle=null,tasks=state.tasks.map{if(it.id==tid)it.copy(state=when(result.kind){AgentTurn.Kind.NEEDS_CONFIRMATION->"Ожидание";AgentTurn.Kind.ERROR->"Ошибка";else->"Завершена"}) else it})
+            state = state.copy(busy=false,paused=false,pauseAvailable=false,activeTaskTitle=null,tasks=state.tasks.map{if(it.id==tid)it.copy(state=when(result.kind){AgentTurn.Kind.NEEDS_CONFIRMATION->"Ожидание";AgentTurn.Kind.ERROR->"Ошибка";AgentTurn.Kind.PARTIAL->"Лимит шагов";else->"Завершена"}) else it})
             logEvent(if(result.kind==AgentTurn.Kind.ERROR)"ERROR" else "INFO","Результат задачи: ${result.kind}")
             refreshWorkspace()
             when(result.kind) {
@@ -538,21 +570,72 @@ class MainActivity : ComponentActivity() {
                     val req = result.confirmation ?: return@launch
                     pending = Pending(req.token,loop,tid)
                     checkpoint(TaskPhase.AWAITING_CONFIRMATION)
-                    state = state.copy(confirmation = AgentConfirmation("Подтверждение действия",req.summary))
+                    showConfirmation(AgentConfirmation(req.token,"Подтверждение действия",req.summary))
                 }
-                else -> { checkpoint(if(result.kind == AgentTurn.Kind.ERROR) TaskPhase.FAILED else TaskPhase.COMPLETED); if(result.text !in result.verifiedActionResults) append(result.text,false) }
+                else -> { checkpoint(when(result.kind){AgentTurn.Kind.ERROR->TaskPhase.FAILED;AgentTurn.Kind.PARTIAL->TaskPhase.INTERRUPTED;else->TaskPhase.COMPLETED}); if(result.text !in result.verifiedActionResults) append(result.text,false) }
             }
         }
     }
-    private fun confirm() {
+    // A queued click from an older dialog cannot approve/reject a newer pending operation.
+    // The opaque request token is not displayed, persisted, or included in model messages.
+    private fun matchesConfirmation(id: String): Boolean =
+        matchesConfirmationIdentity(id,state.confirmation?.id,pending?.token,githubPending?.token)
+
+    private fun showConfirmation(confirmation: AgentConfirmation) {
+        confirmationExpiryJob?.cancel()
+        state = state.copy(confirmation = confirmation)
+        val id = confirmation.id
+        confirmationExpiryJob = uiScope.launch {
+            delay(120_000L)
+            expireConfirmation(id)
+        }
+    }
+
+    private fun expireConfirmation(id: String) {
+        if (!matchesConfirmation(id)) return
+        confirmationExpiryJob = null
+        val expiredTask = pending?.takeIf { it.token == id }
+        val expiredGithub = githubPending?.takeIf { it.token == id }
+        expiredTask?.let { it.loop.reject(it.token); pending = null }
+        expiredGithub?.let { githubMutations.rejectPreview(it.token); githubPending = null }
+        state = state.copy(
+            confirmation = null,
+            tasks = state.tasks.map { if (it.id == expiredTask?.taskId) it.copy(state = "Истекло") else it },
+            githubWriteStatus = if (expiredGithub != null) "Срок подтверждения истёк. Подготовьте действие заново." else state.githubWriteStatus
+        )
+        checkpoint(TaskPhase.INTERRUPTED)
+        append("Срок подтверждения истёк. Действие не выполнено; подготовьте его заново.", false)
+    }
+
+    private fun rejectConfirmation(id: String) {
+        if (!matchesConfirmation(id)) return
+        confirmationExpiryJob?.cancel()
+        confirmationExpiryJob = null
+        val rejected = pending
+        rejected?.let { it.loop.reject(it.token) }
+        githubPending?.let { githubMutations.rejectPreview(it.token) }
+        pending = null
+        githubPending = null
+        state = state.copy(confirmation = null, tasks = state.tasks.map {
+            if (it.id == rejected?.taskId) it.copy(state = "Отменена") else it
+        })
+        checkpoint(TaskPhase.INTERRUPTED)
+        append("Действие отменено.", false)
+    }
+
+    private fun confirm(id: String) {
+        if (!matchesConfirmation(id)) return
+        confirmationExpiryJob?.cancel()
+        confirmationExpiryJob = null
         if(pending!=null && githubPending!=null) {
             pending?.let{it.loop.reject(it.token)}; githubPending?.let{githubMutations.rejectPreview(it.token)}
             pending=null;githubPending=null;state=state.copy(confirmation=null)
             append("Конфликт подтверждений. Оба действия отменены.",false);return
         }
-        githubPending?.let { confirmGithub(it); return }
-        val p = pending ?: return
+        githubPending?.takeIf { it.token == id }?.let { confirmGithub(it); return }
+        val p = pending?.takeIf { it.token == id } ?: return
         pending=null
+        state=state.copy(confirmation=null)
         perform(p.loop,resumeTaskId=p.taskId) { cancel -> p.loop.confirmAndContinue(p.token, cancel::get, pauseFlag::get) }
     }
     private fun stop() {

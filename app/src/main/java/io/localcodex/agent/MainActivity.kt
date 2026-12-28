@@ -69,7 +69,7 @@ class MainActivity : ComponentActivity() {
         return accepted
     }
     private var downloadStop = AtomicBoolean(false)
-    private data class Pending(val token: String, val loop: BoundedAgentLoop)
+    private data class Pending(val token: String, val loop: BoundedAgentLoop, val taskId: String)
 
     private val voicePicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if(result.resultCode==RESULT_OK && !state.busy) {
@@ -159,7 +159,7 @@ class MainActivity : ComponentActivity() {
                     onStop = { stop() },
                     onPauseResume = { if(state.busy && state.pauseAvailable) { val pause=!pauseFlag.get(); pauseFlag.set(pause); state=state.copy(paused=pause,activeTaskTitle=if(pause)"Пауза после текущего шага" else "Локальный запрос") } },
                     onConfirm = { confirm() },
-                    onReject = { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; pending?.let { it.loop.reject(it.token) }; pending = null; state = state.copy(confirmation = null); checkpoint(TaskPhase.INTERRUPTED); append("Действие отменено.", false) },
+                    onReject = { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; val rejected=pending; rejected?.let { it.loop.reject(it.token) }; pending = null; state = state.copy(confirmation = null,tasks=state.tasks.map{if(it.id==rejected?.taskId)it.copy(state="Отменена") else it}); checkpoint(TaskPhase.INTERRUPTED); append("Действие отменено.", false) },
                     onThemeChange = { state = state.copy(darkTheme = it); prefs.edit().putBoolean("dark",it).apply() },
                     onCompactChange = { state = state.copy(compactBubbles = it) },
                     onTaskOpen = { state = state.copy(page = AgentPage.TaskDetails, selectedTask = it) },
@@ -504,15 +504,15 @@ class MainActivity : ComponentActivity() {
         val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter)
         perform(loop) { cancel -> loop.run(text, cancelled=cancel::get,history=history,paused=pauseFlag::get) }
     }
-    private fun perform(loop: BoundedAgentLoop, allowPause:Boolean=true, action: (AtomicBoolean) -> AgentTurn) {
+    private fun perform(loop: BoundedAgentLoop, allowPause:Boolean=true, resumeTaskId:String?=null, action: (AtomicBoolean) -> AgentTurn) {
         val cancel = AtomicBoolean(false)
         stopped = cancel
         stopTask = null
         pauseFlag=AtomicBoolean(false)
-        val tid=UUID.randomUUID().toString()
+        val tid=resumeTaskId ?: UUID.randomUUID().toString()
         activeTaskId=tid
         state = state.copy(busy=true,paused=false,pauseAvailable=allowPause,activeTaskTitle="Локальный запрос",confirmation=null,
-            tasks=(listOf(AgentTaskRow(tid,"Локальная задача","Модель и инструменты","Выполняется"))+state.tasks).take(30))
+            tasks=(if(resumeTaskId!=null && state.tasks.any{it.id==tid}) state.tasks.map{if(it.id==tid)it.copy(state="Выполняется") else it} else (listOf(AgentTaskRow(tid,"Локальная задача","Модель и инструменты","Выполняется"))+state.tasks).take(30)))
         logEvent("INFO","Задача запущена: ${if(state.runtimeMode==AgentRuntimeMode.Embedded) state.embeddedModelId else "localhost"}")
         checkpoint(TaskPhase.RUNNING)
         job = uiScope.launch {
@@ -520,6 +520,7 @@ class MainActivity : ComponentActivity() {
                 try { action(cancel) } catch (_:Exception) { AgentTurn(AgentTurn.Kind.ERROR,"Операция завершилась ошибкой") }
             }
             stopTask?.join()
+            for(verified in result.verifiedActionResults) { append("Подтверждённый результат: $verified",false); logEvent("INFO","Подтверждённое действие завершено") }
             if(omni?.isAlive()==false) { val dead=detachOmni(); withContext(Dispatchers.IO){runCatching{dead?.close()}}; state=state.copy(embeddedReady=false,embeddedStatus="Процесс Omni остановлен; загрузите модель снова") }
             if (cancel.get()) {
                 result.confirmation?.let { loop.reject(it.token) }
@@ -535,11 +536,11 @@ class MainActivity : ComponentActivity() {
             when(result.kind) {
                 AgentTurn.Kind.NEEDS_CONFIRMATION -> {
                     val req = result.confirmation ?: return@launch
-                    pending = Pending(req.token,loop)
+                    pending = Pending(req.token,loop,tid)
                     checkpoint(TaskPhase.AWAITING_CONFIRMATION)
                     state = state.copy(confirmation = AgentConfirmation("Подтверждение действия",req.summary))
                 }
-                else -> { checkpoint(if(result.kind == AgentTurn.Kind.ERROR) TaskPhase.FAILED else TaskPhase.COMPLETED); append(result.text,false) }
+                else -> { checkpoint(if(result.kind == AgentTurn.Kind.ERROR) TaskPhase.FAILED else TaskPhase.COMPLETED); if(result.text !in result.verifiedActionResults) append(result.text,false) }
             }
         }
     }
@@ -552,7 +553,7 @@ class MainActivity : ComponentActivity() {
         githubPending?.let { confirmGithub(it); return }
         val p = pending ?: return
         pending=null
-        perform(p.loop,allowPause=false) { cancel -> p.loop.confirm(p.token, cancel::get) }
+        perform(p.loop,resumeTaskId=p.taskId) { cancel -> p.loop.confirmAndContinue(p.token, cancel::get, pauseFlag::get) }
     }
     private fun stop() {
         if(!state.busy) return

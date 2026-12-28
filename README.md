@@ -14,3 +14,7 @@ The 0.6 app packages a pinned, independently built ARM64 CPU worker rather than 
 ### 0.7 developer workflow (in verification)
 
 The local agent can discover visible app-private files, run bounded literal text search and inspect the latest selected development branch Actions job/step metadata. The user can inspect a selected run and a bounded local-only job log preview. No raw job log is passed to the model. Writes, commits and workflow dispatch continue to require exact one-shot confirmation. The chat preserves scrolling when reviewing older replies. Physical UI, live repository workflow and hardware tests are still required.
+
+### 0.8 task continuation (in verification)
+
+Confirmed changes continue the same task within its original bounded model-call budget. Every subsequent change still requires a separate exact-payload confirmation. Verified host results remain visible even if the follow-up step fails or is stopped. Pending approvals are never replayed across tasks or after expiry.

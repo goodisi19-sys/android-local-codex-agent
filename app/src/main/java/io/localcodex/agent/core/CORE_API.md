@@ -22,3 +22,7 @@ Host injects a `ScopedAgentTools` in the loop constructor using the explicitly s
 - Read-only tools need no mutation confirmation. Cancellation is checked during traversal and reads; model receives bounded results labeled untrusted, without executable or network operations.
 
 `repo.status` accepts exactly empty arguments and returns a bounded, redacted, untrusted summary of the host-selected branch's status. Adapter default reports unavailable. No raw workflow logs, no additional branch or repository parameters, and no mutations.
+
+### Confirm and continue
+
+`confirmAndContinue(token, cancelled, paused)` consumes the single-use token, performs the frozen mutation once, then resumes the same sanitized transcript using only the remaining original model-call budget. The verified host result is appended as untrusted data; each new mutation requires a fresh exact confirmation. Legacy `confirm` remains commit-only. Display `AgentTurn.verifiedActionResults` independently even when continuation errors or is cancelled. Reject, expiry and a new task clear pending state. There is no automatic retry of ambiguous network mutations.

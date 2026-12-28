@@ -1,0 +1,84 @@
+name: Opt-in GitHub client live
+on:
+  push:
+    branches: ['dev/github-live-ci/**']
+permissions: {}
+jobs:
+  sandbox-write:
+    if: github.repository == 'goodisi19-sys/android-local-codex-agent' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+          cache-disabled: true
+      - name: Compile checked-in Kotlin sources without a token
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/live-client"
+          bash experiments/github-client-live/compile.sh "$out"
+          java -cp "$out:$(cat "$out/runtime-classpath.txt")" io.localcodex.agent.github.LiveGitHubClient selftest
+      - name: Exact one-use sandbox branch and commit (never main)
+        env:
+          LOCAL_CODEX_CI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/live-client"
+          java -cp "$out:$(cat "$out/runtime-classpath.txt")" io.localcodex.agent.github.LiveGitHubClient write
+  fixture:
+    if: github.repository == 'goodisi19-sys/android-local-codex-agent' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Produce fixed public non-secret fixture only
+        run: printf 'local-codex-live-fixture\n' > "$RUNNER_TEMP/fixture.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: local-codex-live-fixture-${{ github.run_id }}
+          path: ${{ runner.temp }}/fixture.txt
+          retention-days: 1
+          if-no-files-found: error
+  read-only-evidence:
+    needs: [fixture]
+    if: github.repository == 'goodisi19-sys/android-local-codex-agent' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+          cache-disabled: true
+      - name: Compile checked-in Kotlin sources without a token
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/live-client"
+          bash experiments/github-client-live/compile.sh "$out"
+          java -cp "$out:$(cat "$out/runtime-classpath.txt")" io.localcodex.agent.github.LiveGitHubClient selftest
+      - name: Verify actual Actions run jobs and fixed artifact
+        env:
+          LOCAL_CODEX_CI_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/live-client"
+          java -cp "$out:$(cat "$out/runtime-classpath.txt")" io.localcodex.agent.github.LiveGitHubClient read

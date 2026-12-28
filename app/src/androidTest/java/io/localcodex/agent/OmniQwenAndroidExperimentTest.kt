@@ -16,12 +16,12 @@ import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 
-/** Experiment only: real packaged x86_64 Android NDK subprocess, no JNI, no external server. */
+/** Experiment only: real packaged AArch64 Android NDK subprocess under native bridge, no JNI, no external server. */
 class OmniQwenAndroidExperimentTest {
     private val context get()=InstrumentationRegistry.getInstrumentation().targetContext
     private fun worker():File {
         require(InstrumentationRegistry.getArguments().getString("omniQwenExperiment")=="true")
-        assertTrue("Only isolated emulator package",context.packageName.endsWith(".smoke"))
+        assertEquals("Isolated native bridge test package", "io.localcodex.agent",context.packageName)
         assertTrue(AndroidProcess.is64Bit())
         val dir=File(context.applicationInfo.nativeLibraryDir).canonicalFile
         val executable=File(dir,"liblocalcodex_omni_worker.so")
@@ -29,7 +29,7 @@ class OmniQwenAndroidExperimentTest {
         val header=ByteArray(20).also { b -> java.io.DataInputStream(executable.inputStream()).use{it.readFully(b)} }
         assertArrayEquals(byteArrayOf(0x7f,0x45,0x4c,0x46),header.copyOfRange(0,4))
         assertEquals(2,header[4].toInt());assertEquals(1,header[5].toInt())
-        assertEquals("x86-64 ELF e_machine",62,(header[18].toInt() and 255) or ((header[19].toInt() and 255) shl 8))
+        assertEquals("AArch64 ELF e_machine",183,(header[18].toInt() and 255) or ((header[19].toInt() and 255) shl 8))
         return executable
     }
     @Test fun packageProbe() {
@@ -69,7 +69,7 @@ class OmniQwenAndroidExperimentTest {
                 process.outputStream.flush()
                 Lcw1.response(input)
             }).get(180,TimeUnit.SECONDS)
-            Log.i("OmniQwenExperiment","actual_android_cpu=true model=${spec.id} sha=${spec.sha256} answer=${response.payload.take(80)} metrics=${response.metrics}")
+            Log.i("OmniQwenExperiment","actual_android_cpu=true translated_arm64=true model=${spec.id} sha=${spec.sha256} answer=${response.payload.take(80)} metrics=${response.metrics}")
             assertTrue("Native worker inference not completed: ${response.reason}",response.ok && response.reason in setOf("eos","template_stop"))
             assertTrue(response.metrics.inputTokens>0 && response.metrics.outputTokens>0 && response.metrics.inputTokens+response.metrics.outputTokens<=2048)
             assertEquals("45",response.payload.trim())

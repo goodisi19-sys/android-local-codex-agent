@@ -55,6 +55,7 @@ class GitHubClient(
 
     fun prepareDispatch(repo: RepoRef, workflow: String, branch: String, inputs: Map<String, String> = emptyMap()): GitHubMutationPreview.Dispatch {
         validateRepo(repo); requireDevBranch(repo, branch); validateWorkflow(workflow)
+        require("codex_request_id" !in inputs) { "Reserved durable dispatch input" }
         val frozen = freezeInputs(inputs)
         return issue(GitHubMutationPreview.Dispatch(UUID.randomUUID().toString(), repo, branch, workflow, frozen, branchSha(repo, branch)))
     }
@@ -267,6 +268,46 @@ class GitHubClient(
         return BranchHeadSha(repo, branch, sha)
     }
 
+    /** A correlated workflow opts in using a narrow canonical YAML header. No arbitrary YAML interpretation. */
+    fun inspectCorrelatedDispatch(repo:RepoRef, workflow:String, branch:String):BuildRunScope {
+        validateRepo(repo);validateWorkflow(workflow);requireDevBranch(repo,branch)
+        val head=branchHeadSha(repo,branch)
+        val path=".github/workflows/$workflow"
+        validateWorkflowPath(path)
+        require(supportsDurableDispatch(repo,path,head.sha)){"Workflow does not opt in to exact correlation"}
+        val probe=BuildRunScope(repo,branch,head.sha,path,"workflow_dispatch",java.time.Instant.EPOCH)
+        val prior=exactWorkflowRuns(probe)
+        require(!prior.truncated){"Prior runs listing incomplete"}
+        return probe.copy(priorRunIds=prior.runs.mapTo(linkedSetOf()){it.id})
+    }
+
+    private fun supportsDurableDispatch(repo:RepoRef,path:String,sha:String):Boolean {
+        val src=file(repo,path,sha)
+        require(src.path==path && src.bytes.size<=65536)
+        return DurableWorkflowProfile.supports(Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(src.bytes)).toString())
+    }
+
+    /** The caller must have made the durable claim after an exact user confirmation. */
+    internal fun postClaimedDispatch(permit:BuildDispatchPermit,cancelled:()->Boolean):DispatchOutcome {
+        var started=false
+        return try{
+            val scope=permit.takeScope()
+            val nonce=requireNotNull(scope.correlationId)
+            require(scope.event=="workflow_dispatch" && nonce==permit.taskId.toString())
+            requireDevBranch(scope.repo,scope.branch)
+            check(!cancelled())
+            require(branchSha(scope.repo,scope.branch)==scope.headSha)
+            check(!cancelled())
+            // Even the selected ref can change after this GET; reconciliation checks actual run SHA.
+            val payload=Json.obj("ref" to Json.str(scope.branch),"inputs" to Json.obj("codex_request_id" to Json.str(nonce)))
+            started=true
+            val response=request("POST",repoPath(scope.repo,"/actions/workflows/${encPath(scope.workflow.substringAfterLast('/'))}/dispatches"),
+                Json.stringify(payload).toByteArray(Charsets.UTF_8),expected=(100..599).toSet())
+            when(response.status){204->DispatchOutcome.ACCEPTED;in setOf(400,401,403,404,405,410,422)->DispatchOutcome.REJECTED;else->DispatchOutcome.UNCERTAIN}
+        }catch(_:Exception){if(started)DispatchOutcome.UNCERTAIN else DispatchOutcome.REJECTED}
+    }
+
     /**
      * Bounded, read-only exact workflow run listing. Filters are sent to the Actions endpoint, then
      * every candidate is checked again locally; mismatching/fork rows are discarded, never trusted.
@@ -315,6 +356,7 @@ class GitHubClient(
                     createdAt = created,
                     updatedAt = updated,
                     headRepository = headRepo,
+                    displayTitle = r.optionalString("display_title")?.takeIf { it.matches(Regex("[0-9a-f-]{36}")) },
                 )
                 val baseMatches = baseRepo.equals(scope.repo.fullName(), ignoreCase = true)
                 val workflowMatches = workflowPathMatches(path, scope.workflow, scope.branch)
@@ -410,6 +452,7 @@ class GitHubClient(
     /** Workflow dispatch is a write and requires a one-use approval bound to this exact operation. */
     fun dispatchWorkflow(repo: RepoRef, workflowFile: String, ref: String, inputs: Map<String, String> = emptyMap()) {
         validateRepo(repo); validateWorkflow(workflowFile); validateBranch(ref)
+        require("codex_request_id" !in inputs) { "Reserved durable dispatch input" }
         val frozen = freezeInputs(inputs)
         approve(ApprovedMutation.DispatchWorkflow(repo, workflowFile, ref, frozen))
         requireDevBranch(repo, ref)

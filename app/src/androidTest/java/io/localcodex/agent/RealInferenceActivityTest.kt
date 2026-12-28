@@ -76,8 +76,21 @@ class RealInferenceActivityTest {
             metric("confirmed_completion_ms",SystemClock.elapsedRealtime()-confirm)
             val readStart=SystemClock.elapsedRealtime()
             send("Какой идентификатор хранится внутри файла $hiddenPath? Узнай его и выведи значение без пояснений.")
-            ui.waitUntil(270_000){ noBusy() && hasText(hidden,true) }
+            ui.waitUntil(95_000){ noBusy() }
             assertFalse("Read must not propose mutation",hasTag("confirm_action"))
+            try {
+                // A reply in a long chat may be below the current lazy viewport. Test
+                // normal user scrolling without accepting a fabricated/incorrect value.
+                ui.onNodeWithTag("chat_messages").performScrollToNode(androidx.compose.ui.test.hasText(hidden,substring=true))
+                ui.waitUntil(15_000){hasText(hidden,true)}
+                ui.onNodeWithText(hidden,substring=true).assertIsDisplayed()
+            } catch(t:Throwable) {
+                ui.onRoot().printToLog("RealInferenceTest")
+                // Dedicated .smoke data only: capture read-only journal after task, before reset.
+                val last=runCatching{SessionStore(File(context.noBackupFilesDir,"local-agent-session")).context(6000,12).lastOrNull()?.content.orEmpty()}.getOrDefault("")
+                android.util.Log.i("RealInferenceTest","Actual unknown-value response did not display; expected=$hidden; last=${last.take(1000)}")
+                throw t
+            }
             metric("unseen_value_read_ms",SystemClock.elapsedRealtime()-readStart)
             // No simulation and no post-hoc correction: user must receive real verified receipt.
             ui.onNodeWithTag("main_menu").performClick()

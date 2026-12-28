@@ -18,6 +18,7 @@ internal fun validateBuildIntent(i:BuildIntent){
     require(s.branch.length in 1..255 && s.branch.matches(Regex("[A-Za-z0-9_./-]+")) && s.branch.split('/').none{it.isBlank()||it in setOf(".","..")} && !s.branch.contains("..") && s.branch.lowercase() !in setOf("main","master","head"))
     require(s.headSha.matches(Regex("[0-9a-f]{40}")) && s.workflow.matches(Regex("\\.github/workflows/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml")))
     require(s.event in setOf("push","workflow_dispatch") && s.priorRunIds.size<=1024 && s.priorRunIds.all{it in 1..9007199254740991L})
+    require(s.correlationId == null || s.event == "workflow_dispatch" && s.correlationId == i.taskId.toString())
     require(!s.notBefore.isAfter(i.createdAt) && i.expiresAt.isAfter(i.createdAt) && !i.expiresAt.isAfter(i.createdAt.plusSeconds(86400)))
     require(i.bound?.id !in s.priorRunIds)
     if(s.event=="push") require(i.post==DispatchOutcome.NOT_CLAIMED && i.state!=BuildIntentState.PREPARED)
@@ -26,7 +27,7 @@ internal fun validateBuildIntent(i:BuildIntent){
     if(i.state in setOf(BuildIntentState.RUNNING,BuildIntentState.SUCCEEDED))require(i.bound!=null)
     if(i.state==BuildIntentState.FAILED)require(i.bound!=null || i.post==DispatchOutcome.REJECTED)
     if(s.event=="workflow_dispatch" && (i.bound!=null || i.state==BuildIntentState.AWAITING_RUN)) require(i.post!=DispatchOutcome.NOT_CLAIMED)
-    if(i.state==BuildIntentState.ABANDONED)require(s.event=="push") // never erase a possibly submitted dispatch
+    if(i.state==BuildIntentState.ABANDONED)require(s.event=="push" || i.post==DispatchOutcome.NOT_CLAIMED) // never erase a possibly submitted dispatch
 }
 interface BuildCoordinatorStore {
     fun load():BuildIntent?
@@ -48,17 +49,18 @@ class BuildCoordinator(private val store:BuildCoordinatorStore,private val now:(
         preparedLocally=null
         return created
     }
-    @Synchronized fun prepareDispatch(scope:BuildRunScope,expiresAt:Instant):BuildIntent {
+    @Synchronized fun prepareDispatch(scope:BuildRunScope,expiresAt:Instant,taskId:UUID=UUID.randomUUID()):BuildIntent {
         require(scope.event=="workflow_dispatch")
-        val created=begin(scope,expiresAt,BuildIntentState.PREPARED)
+        val created=begin(scope,expiresAt,BuildIntentState.PREPARED,taskId)
         preparedLocally=created.taskId
         return created
     }
-    private fun begin(scope:BuildRunScope,expires:Instant,state:BuildIntentState):BuildIntent {
-        val previous=store.load()
+    private fun begin(scope:BuildRunScope,expires:Instant,state:BuildIntentState,taskId:UUID=UUID.randomUUID()):BuildIntent {
+        var previous=store.load()
+        if(previous!=null && previous.scope.event=="workflow_dispatch" && previous.post==DispatchOutcome.NOT_CLAIMED && previous.state in setOf(BuildIntentState.PREPARED,BuildIntentState.UNKNOWN) && (preparedLocally!=previous.taskId || !now().isBefore(previous.expiresAt))) { previous=update(previous,previous.copy(state=BuildIntentState.ABANDONED)); preparedLocally=null }
         check(previous==null || previous.state in setOf(BuildIntentState.SUCCEEDED,BuildIntentState.FAILED,BuildIntentState.ABANDONED)){"Unresolved intent; reconcile first"}
         val frozen=scope.copy(priorRunIds=Collections.unmodifiableSet(LinkedHashSet(scope.priorRunIds)))
-        val next=BuildIntent(UUID.randomUUID(),frozen,now(),expires,state)
+        val next=BuildIntent(taskId,frozen,now(),expires,state)
         check(store.compareAndSet(previous,next)){"Build intent changed"}
         return next
     }
@@ -69,6 +71,12 @@ class BuildCoordinator(private val store:BuildCoordinatorStore,private val now:(
         if(!now().isBefore(old.expiresAt)){update(old,old.copy(state=BuildIntentState.UNKNOWN));error("Intent expired")}
         val next=update(old,old.copy(state=BuildIntentState.AWAITING_RUN,post=DispatchOutcome.CLAIMED))
         return BuildDispatchPermit(id,next.scope)
+    }
+    @Synchronized fun cancelPreparedDispatch(id:UUID):BuildIntent {
+        val old=requireCurrent(id)
+        check(old.scope.event=="workflow_dispatch" && old.post==DispatchOutcome.NOT_CLAIMED && old.state==BuildIntentState.PREPARED)
+        preparedLocally=null
+        return update(old,old.copy(state=BuildIntentState.ABANDONED))
     }
     @Synchronized fun recordPost(id:UUID,outcome:DispatchOutcome):BuildIntent {
         require(outcome in setOf(DispatchOutcome.ACCEPTED,DispatchOutcome.REJECTED,DispatchOutcome.UNCERTAIN))

@@ -7,9 +7,10 @@ class BuildCoordinatorTest {
     private val now=Instant.parse("2026-12-28T12:00:00Z")
     private val repo=RepoRef("owner","repo")
     private val workflow=".github/workflows/android.yml"
+    private val nonce=java.util.UUID.fromString("12345678-1234-1234-1234-123456789abc")
     private val sha="a".repeat(40)
-    private fun scope(event:String="workflow_dispatch",prior:Set<Long> =emptySet())=BuildRunScope(repo,"dev/build",sha,workflow,event,now,prior)
-    private fun run(event:String="workflow_dispatch",id:Long=42,attempt:Long=1,status:String="in_progress",conclusion:String?=null,commit:String=sha)=ExactWorkflowRun(repo,id,attempt,"dev/build",commit,workflow,event,status,conclusion,now.plusSeconds(1).toString(),now.plusSeconds(1).toString(),"owner/repo")
+    private fun scope(event:String="workflow_dispatch",prior:Set<Long> =emptySet())=BuildRunScope(repo,"dev/build",sha,workflow,event,now,prior,if(event=="workflow_dispatch")nonce.toString() else null)
+    private fun run(event:String="workflow_dispatch",id:Long=42,attempt:Long=1,status:String="in_progress",conclusion:String?=null,commit:String=sha)=ExactWorkflowRun(repo,id,attempt,"dev/build",commit,workflow,event,status,conclusion,now.plusSeconds(1).toString(),now.plusSeconds(1).toString(),"owner/repo",if(event=="workflow_dispatch")nonce.toString() else null)
     private fun listing(vararg runs:ExactWorkflowRun)=ExactWorkflowRunListing(runs.toList(),false)
     private class Mem:BuildCoordinatorStore{
         var item:BuildIntent?=null
@@ -18,7 +19,7 @@ class BuildCoordinatorTest {
     }
     @Test fun durableClaimAndSingleUsePermit(){
         val store=Mem();val c=BuildCoordinator(store){now}
-        val s=scope();val p=c.prepareDispatch(s,now.plusSeconds(60))
+        val s=scope();val p=c.prepareDispatch(s,now.plusSeconds(60),nonce)
         assertThrows(IllegalStateException::class.java){c.claimDispatch(p.taskId,s.copy(headSha="b".repeat(40)))}
         val permit=c.claimDispatch(p.taskId,s)
         assertEquals(DispatchOutcome.CLAIMED,store.load()!!.post)
@@ -27,13 +28,13 @@ class BuildCoordinatorTest {
         assertThrows(IllegalStateException::class.java){c.claimDispatch(p.taskId,s)}
     }
     @Test fun preparedBeforeRestartCannotPost(){
-        val store=Mem();val p=BuildCoordinator(store){now}.prepareDispatch(scope(),now.plusSeconds(60))
+        val store=Mem();val p=BuildCoordinator(store){now}.prepareDispatch(scope(),now.plusSeconds(60),nonce)
         val r=BuildCoordinator(store){now}
         assertThrows(IllegalStateException::class.java){r.claimDispatch(p.taskId,p.scope)}
         assertEquals(BuildIntentState.PREPARED,r.reconcile(p.taskId,listing(run())).state)
     }
     @Test fun uncertainPostReconcilesWithoutRetry(){
-        val store=Mem();val c=BuildCoordinator(store){now};val p=c.prepareDispatch(scope(),now.plusSeconds(60))
+        val store=Mem();val c=BuildCoordinator(store){now};val p=c.prepareDispatch(scope(),now.plusSeconds(60),nonce)
         c.claimDispatch(p.taskId,p.scope)
         assertEquals(BuildIntentState.UNKNOWN,c.recordPost(p.taskId,DispatchOutcome.UNCERTAIN).state)
         val r=BuildCoordinator(store){now}
@@ -60,18 +61,18 @@ class BuildCoordinatorTest {
         assertEquals(BuildIntentState.AMBIGUOUS,other.reconcile(q.taskId,listing(run(event="push"),run(event="push",id=43))).state)
     }
     @Test fun expiryDoesNotPermitNewDispatch(){
-        var clock=now;val c=BuildCoordinator(Mem()){clock};val p=c.prepareDispatch(scope(),now.plusSeconds(1))
+        var clock=now;val c=BuildCoordinator(Mem()){clock};val p=c.prepareDispatch(scope(),now.plusSeconds(1),nonce)
         clock=now.plusSeconds(2)
         assertThrows(IllegalStateException::class.java){c.claimDispatch(p.taskId,p.scope)}
         assertEquals(BuildIntentState.UNKNOWN,c.current()!!.state)
-        assertThrows(IllegalStateException::class.java){c.prepareDispatch(scope(),clock.plusSeconds(100))}
+        assertEquals(BuildIntentState.PREPARED,c.prepareDispatch(scope(),clock.plusSeconds(100),nonce).state)
     }
     @Test fun fileRoundTripAndCorruptionFailClosed(){
         val dir=Files.createTempDirectory("build-task").toFile()
         try{
             val target=dir.resolve("intent.bin")
             val c=BuildCoordinator(FileBuildCoordinatorStore(target)){now}
-            val p=c.prepareDispatch(scope(prior=setOf(8)),now.plusSeconds(60))
+            val p=c.prepareDispatch(scope(prior=setOf(8)),now.plusSeconds(60),nonce)
             c.claimDispatch(p.taskId,p.scope)
             val r=BuildCoordinator(FileBuildCoordinatorStore(target)){now}
             assertEquals(DispatchOutcome.CLAIMED,r.current()!!.post)
@@ -79,7 +80,7 @@ class BuildCoordinatorTest {
             assertEquals(BuildIntentState.RUNNING,r.reconcile(p.taskId,listing(run())).state)
             target.writeBytes(byteArrayOf(1,2,3))
             assertThrows(BuildStateQuarantinedException::class.java){r.current()}
-            assertThrows(BuildStateQuarantinedException::class.java){r.prepareDispatch(scope(),now.plusSeconds(60))}
+            assertThrows(BuildStateQuarantinedException::class.java){r.prepareDispatch(scope(),now.plusSeconds(60),nonce)}
         }finally{dir.deleteRecursively()}
     }
 }

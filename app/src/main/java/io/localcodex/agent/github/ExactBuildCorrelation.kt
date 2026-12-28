@@ -14,6 +14,7 @@ data class BuildRunScope(
     val event: String,
     val notBefore: Instant,
     val priorRunIds: Set<Long> = emptySet(),
+    val correlationId: String? = null,
 )
 
 /** Only metadata needed for exact correlation; no workflow logs or user content are carried. */
@@ -30,6 +31,7 @@ data class ExactWorkflowRun(
     val createdAt: String,
     val updatedAt: String,
     val headRepository: String,
+    val displayTitle: String? = null,
 )
 
 data class ExactWorkflowRunListing(val runs: List<ExactWorkflowRun>, val truncated: Boolean)
@@ -57,6 +59,7 @@ object ExactBuildCorrelator {
                 run.branch == scope.branch && run.headSha == scope.headSha &&
                 run.workflowPath in setOf(scope.workflow, "${scope.workflow}@refs/heads/${scope.branch}", "${scope.workflow}@${scope.branch}") &&
                 run.event == scope.event &&
+                (scope.event != "workflow_dispatch" || scope.correlationId != null && run.displayTitle == scope.correlationId) &&
                 run.createdAt.let { runCatching { !Instant.parse(it).isBefore(scope.notBefore) }.getOrDefault(false) } &&
                 run.id > 0 && run.attempt > 0 && run.id !in scope.priorRunIds
         }

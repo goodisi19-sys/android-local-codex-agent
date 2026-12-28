@@ -11,15 +11,21 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.os.SystemClock
 import android.os.Build
 import android.app.KeyguardManager
+import android.graphics.Rect
 
-/** A short-lived, read-only snapshot of a manually selected app. No events are stored or streamed. */
-data class VisibleScreenPreview(val packageName: String, val lines: List<String>, val capturedAtElapsedMs: Long)
+/** A short-lived manually captured app snapshot. Never persisted or sent to a model. */
+data class VisibleScreenPreview(
+    val packageName: String,val lines: List<String>,val capturedAtElapsedMs: Long,
+    val reviewId: String="",val clickTargets: List<ManualClickTarget> = emptyList()
+)
 
 class VisibleScreenPreviewService : AccessibilityService() {
     private val callback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
         override fun onClicked(controller: AccessibilityButtonController) {
-            // Only a physical accessibility button press can trigger a read.
-            captureSelectedApp()
+            // Only the Android accessibility button callback can reach ACTION_CLICK.
+            val action = synchronized(lock) { clickGate.take()?.let { it to selectionGeneration } }
+            if (action != null) performSelectedClick(action.first,action.second)
+            else captureSelectedApp()
         }
         override fun onAvailabilityChanged(controller: AccessibilityButtonController, available:Boolean) {
             buttonAvailable=available
@@ -29,103 +35,149 @@ class VisibleScreenPreviewService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        // Request the user-triggerable button; avoid interactive window enumeration.
-        serviceInfo = serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_REQUEST_ACCESSIBILITY_BUTTON }
+        serviceInfo=serviceInfo.apply {
+            flags=flags or AccessibilityServiceInfo.FLAG_REQUEST_ACCESSIBILITY_BUTTON or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+        }
         accessibilityButtonController.registerAccessibilityButtonCallback(callback)
-        connected = true
+        connected=true
         buttonAvailable=accessibilityButtonController.isAccessibilityButtonAvailable
     }
-
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Deliberately ignore events. No passive capture, recording, or model dispatch.
+        // No passive capture, recording, model dispatch, or background action.
     }
-    override fun onInterrupt() { clearSelection() }
-    override fun onDestroy() {
+    override fun onInterrupt(){ clearSelection() }
+    override fun onDestroy(){
         runCatching { accessibilityButtonController.unregisterAccessibilityButtonCallback(callback) }
-        connected = false
-        buttonAvailable=false
+        connected=false; buttonAvailable=false
         clearSelection()
         super.onDestroy()
     }
+    private fun unlocked() = (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == false
 
     private fun captureSelectedApp() {
         val selected = synchronized(lock) {
-            val p = selection?.takeIf { SystemClock.elapsedRealtime() <= it.expiresAt }
-            selection = null // consume the one-time authorization even if capture fails
-            lastPreview = null
+            val p=selection?.takeIf { SystemClock.elapsedRealtime()<it.expiresAt }
+            selection=null; lastPreview=null
             p
         } ?: return
-        if((getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked != false) return
-        val root = rootInActiveWindow ?: return
+        if(!unlocked()) return
+        val root=rootInActiveWindow ?: return
         try {
-            val pkg = root.packageName?.toString() ?: return
-            if (pkg != selected.packageName || isBlockedPackage(pkg)) return
-            val lines = mutableListOf<String>()
-            // If there is a password/credential/purchase UI, discard the entire capture, not just its field.
-            if (!visit(root, 0, lines, intArrayOf(0))) return
-            synchronized(lock) { if (selectionGeneration == selected.generation && SystemClock.elapsedRealtime() <= selected.expiresAt) lastPreview = VisibleScreenPreview(pkg, lines.toList(), SystemClock.elapsedRealtime()) }
+            val snapshot=scan(root, selected.packageName)?.first ?: return
+            synchronized(lock) {
+                if(selectionGeneration==selected.generation && SystemClock.elapsedRealtime()<selected.expiresAt)
+                    lastPreview=Captured(snapshot,SystemClock.elapsedRealtime())
+            }
         } finally { root.recycle() }
     }
-
-    private fun visit(node: AccessibilityNodeInfo, depth: Int, lines: MutableList<String>, count: IntArray): Boolean {
-        if (++count[0] > MAX_NODES || depth > MAX_DEPTH) return false
-        if (!node.isVisibleToUser) return true
-        val cls = node.className?.toString().orEmpty()
-        val text = node.text?.toString().orEmpty()
-        val description = node.contentDescription?.toString().orEmpty()
-        if (node.isPassword || (Build.VERSION.SDK_INT>=34 && node.isAccessibilityDataSensitive) || sensitive.containsMatchIn("$text $description $cls")) return false
-        if (!node.isEditable && !cls.contains("EditText", ignoreCase = true)) {
-            listOf(text, description).distinct().filter { it.isNotBlank() }.forEach { label ->
-                // Omit token-like strings and redact known credential patterns as a conservative fallback.
-                if (!tokenLike.containsMatchIn(label) && !privateData.containsMatchIn(label) && lines.size < MAX_LINES) {
-                    lines += label.take(MAX_LINE_CHARS)
-                }
+    private fun performSelectedClick(permit: ClickPermit,generation: Long) {
+        // Authorization was consumed before reading or acting; failed verification also consumes it.
+        var outcome=false
+        try {
+            if(!unlocked()) return
+            val root=rootInActiveWindow ?: return
+            try {
+                val (fresh,nodes)=scan(root,permit.snapshot.packageName) ?: return
+                if(!clickGate.accepts(permit,fresh)) return
+                val expected=nodes.singleOrNull { it.path==permit.target.id } ?: return
+                val target=nodeAtPath(root,expected.path) ?: return
+                try {
+                    // Refresh the specific target before use, not the old preview node object.
+                    if(!target.refresh() || describe(target,expected.path)!=expected || !unlocked()) return
+                    synchronized(lock) {
+                        if(connected && buttonAvailable && selectionGeneration==generation &&
+                            clickGate.accepts(permit,fresh)) {
+                            outcome=target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        }
+                    }
+                } finally { target.recycle() }
+            } finally { root.recycle() }
+        } finally {
+            synchronized(lock) {
+                if(selectionGeneration==generation) lastClickResult=outcome
             }
         }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            try { if (!visit(child, depth + 1, lines, count)) return false } finally { child.recycle() }
+    }
+
+    private fun scan(root: AccessibilityNodeInfo,pkg:String): Pair<ScreenSnapshot,List<ScreenNode>>? {
+        if(root.packageName?.toString()!=pkg || pkg==packageName ||
+            !LaunchableApplicationPolicy.packageAllowed(pkg)) return null
+        val nodes=mutableListOf<ScreenNode>()
+        if(!visit(root,"root",0,nodes)) return null
+        return (ManualScreenPolicy.build(pkg,root.windowId,nodes) ?: return null) to nodes
+    }
+    private fun describe(n:AccessibilityNodeInfo,path:String): ScreenNode {
+        val b=Rect(); n.getBoundsInScreen(b)
+        return ScreenNode(path,n.windowId,n.packageName?.toString().orEmpty(),n.className?.toString().orEmpty(),
+            n.viewIdResourceName.orEmpty(),n.text?.toString().orEmpty(),n.contentDescription?.toString().orEmpty(),
+            ScreenBounds(b.left,b.top,b.right,b.bottom),n.isVisibleToUser,n.isClickable,n.isEnabled,n.isEditable,
+            n.isPassword,Build.VERSION.SDK_INT>=34 && n.isAccessibilityDataSensitive,n.isSelected,n.isChecked,n.childCount)
+    }
+    private fun visit(n:AccessibilityNodeInfo,path:String,depth:Int,nodes:MutableList<ScreenNode>):Boolean {
+        if(nodes.size>=160 || depth>20) return false
+        nodes+=describe(n,path)
+        for(i in 0 until n.childCount){
+            val child=n.getChild(i) ?: return false
+            try { if(!visit(child,"$path.$i",depth+1,nodes)) return false } finally { child.recycle() }
         }
         return true
     }
+    private fun nodeAtPath(root: AccessibilityNodeInfo,path:String): AccessibilityNodeInfo? {
+        var current=AccessibilityNodeInfo.obtain(root)
+        for(part in path.removePrefix("root").trimStart('.').split('.').filter { it.isNotEmpty() }){
+            val index=part.toIntOrNull() ?: run { current.recycle(); return null }
+            val child=current.getChild(index)
+            current.recycle()
+            current=child ?: return null
+        }
+        return current
+    }
 
     companion object {
-        private const val MAX_NODES = 160
-        private const val MAX_DEPTH = 20
-        private const val MAX_LINES = 30
-        private const val MAX_LINE_CHARS = 140
-        private val lock = Any()
-        private data class Selection(val packageName: String, val expiresAt: Long, val generation: Long)
-        private var selectionGeneration: Long = 0
-        private var selection: Selection? = null
-        private var lastPreview: VisibleScreenPreview? = null
-        @Volatile var connected: Boolean = false
+        private val lock=Any()
+        private data class Selection(val packageName:String,val expiresAt:Long,val generation:Long)
+        private data class Captured(val snapshot:ScreenSnapshot,val at:Long)
+        private var selectionGeneration=0L
+        private var selection:Selection?=null
+        private var lastPreview:Captured?=null
+        private val clickGate=ManualClickGate(SystemClock::elapsedRealtime)
+        private var lastClickResult:Boolean?=null
+        @Volatile var connected:Boolean=false
             private set
         @Volatile var buttonAvailable:Boolean=false
             private set
-        private val sensitive = Regex("(?iu)password|passcode|sign.in|log.in|verification code|one.time|otp|bank|payment|credit card|biometric|unlock|security|permission|authentication|парол|пин.код|код подтверж|вход в аккаунт|оплат|банк|разрешени|безопасност|биометри|разблокир")
-        private val tokenLike = Regex("(?i)(bearer|api[_ -]?key|secret|access[_ -]?token)\\s*[:=]?|\\b[A-Za-z0-9_-]{24,}\\b")
-        private val privateData = Regex("\\b[0-9]{6,}\\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
-        private fun isBlockedPackage(pkg: String): Boolean = !LaunchableApplicationPolicy.packageAllowed(pkg)
 
-        fun openAccessibilitySettings(context: Context) {
+        fun openAccessibilitySettings(context:Context) {
             context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
-
-        /** Only call from direct app UI click after user picks this exact installed package. Expires in 60 sec. */
-        fun prepareManualPreview(packageName: String): Boolean = synchronized(lock) {
-            if (!connected || !buttonAvailable || !packageName.matches(Regex("[A-Za-z0-9_.]+")) || isBlockedPackage(packageName)) return@synchronized false
-            lastPreview = null
-            selection = Selection(packageName, SystemClock.elapsedRealtime() + 60_000L, ++selectionGeneration)
+        fun prepareManualPreview(packageName:String):Boolean=synchronized(lock){
+            clearSelection()
+            if(!connected || !buttonAvailable || !LaunchableApplicationPolicy.packageAllowed(packageName)) return@synchronized false
+            selection=Selection(packageName,SystemClock.elapsedRealtime()+60_000L,selectionGeneration)
             true
         }
-
-        /** UI can retrieve the snapshot once, without persistence, within two minutes. */
-        fun consumePreview(): VisibleScreenPreview? = synchronized(lock) {
-            val result = lastPreview?.takeIf { SystemClock.elapsedRealtime() - it.capturedAtElapsedMs <= 120_000L }
-            lastPreview = null
-            result
+        /** One read, review expiry starts at original capture time (not after returning to our UI). */
+        fun consumePreview():VisibleScreenPreview?=synchronized(lock){
+            val captured=lastPreview
+            lastPreview=null
+            if(captured==null || SystemClock.elapsedRealtime()-captured.at>=120_000L) return@synchronized null
+            val id=clickGate.review(captured.snapshot,captured.at+120_000L)
+            VisibleScreenPreview(captured.snapshot.packageName,captured.snapshot.lines,captured.at,id,captured.snapshot.targets)
         }
-        fun clearSelection() = synchronized(lock) { ++selectionGeneration; selection = null; lastPreview = null }
+        /** Call ONLY from the direct UI confirmation for an exact currently selected target.
+         * Arming never reads the window or clicks. User must return and physically press
+         * the Android accessibility button before expiry. */
+        fun armManualClick(packageName:String,reviewId:String,targetId:String):Boolean=synchronized(lock){
+            ++selectionGeneration; selection=null; lastPreview=null; lastClickResult=null
+            if(!connected || !buttonAvailable || !LaunchableApplicationPolicy.packageAllowed(packageName)){
+                clickGate.clear(); return@synchronized false
+            }
+            clickGate.arm(packageName,reviewId,targetId)
+        }
+        /** One-use result: null = no result / expired; true = Android accepted ACTION_CLICK. */
+        fun consumeClickResult():Boolean?=synchronized(lock){ lastClickResult.also { lastClickResult=null } }
+        fun clearSelection()=synchronized(lock){
+            ++selectionGeneration; selection=null; lastPreview=null; clickGate.clear(); lastClickResult=null
+        }
     }
 }

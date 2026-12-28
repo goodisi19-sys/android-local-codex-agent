@@ -54,19 +54,19 @@ class FileBuildCoordinatorStore(private val file:File):BuildCoordinatorStore {
         validateBuildIntent(i)
         val buffer=ByteArrayOutputStream()
         DataOutputStream(buffer).use{o->
-            o.writeInt(MAGIC);o.writeInt(1)
+            o.writeInt(MAGIC);o.writeInt(2)
             o.writeLong(i.taskId.mostSignificantBits);o.writeLong(i.taskId.leastSignificantBits)
-            with(i.scope){o.writeUTF(repo.owner);o.writeUTF(repo.name);o.writeUTF(branch);o.writeUTF(headSha);o.writeUTF(workflow);o.writeUTF(event);writeInstant(o,notBefore);o.writeInt(priorRunIds.size);priorRunIds.sorted().forEach(o::writeLong)}
+            with(i.scope){o.writeUTF(repo.owner);o.writeUTF(repo.name);o.writeUTF(branch);o.writeUTF(headSha);o.writeUTF(workflow);o.writeUTF(event);writeInstant(o,notBefore);o.writeInt(priorRunIds.size);priorRunIds.sorted().forEach(o::writeLong);o.writeBoolean(correlationId!=null);correlationId?.let(o::writeUTF)}
             writeInstant(o,i.createdAt);writeInstant(o,i.expiresAt);o.writeUTF(i.state.name);o.writeUTF(i.post.name)
             o.writeByte(if(i.bound!=null)1 else 0);i.bound?.let{o.writeLong(it.id);o.writeLong(it.attempt)}
         }
         return buffer.toByteArray().also{check(it.size<=MAX_BYTES)}
     }
     private fun decode(bytes:ByteArray):BuildIntent=DataInputStream(ByteArrayInputStream(bytes)).use{i->
-        check(i.readInt()==MAGIC && i.readInt()==1)
+        check(i.readInt()==MAGIC);val version=i.readInt();check(version in 1..2)
         val id=UUID(i.readLong(),i.readLong());val repo=RepoRef(i.readUTF(),i.readUTF());val branch=i.readUTF();val sha=i.readUTF();val workflow=i.readUTF();val event=i.readUTF();val notBefore=readInstant(i)
         val count=i.readInt();check(count in 0..1024);val ids=LinkedHashSet<Long>();repeat(count){check(ids.add(i.readLong()))}
-        val scope=BuildRunScope(repo,branch,sha,workflow,event,notBefore,Collections.unmodifiableSet(ids))
+        val scope=BuildRunScope(repo,branch,sha,workflow,event,notBefore,Collections.unmodifiableSet(ids),if(version==2 && i.readBoolean())i.readUTF() else null)
         val created=readInstant(i);val expires=readInstant(i);val state=BuildIntentState.valueOf(i.readUTF());val post=DispatchOutcome.valueOf(i.readUTF())
         val bound=when(i.readUnsignedByte()){0->null;1->BoundBuildRun(i.readLong(),i.readLong());else->error("Invalid flag")}
         check(i.read()==-1);BuildIntent(id,scope,created,expires,state,post,bound)

@@ -1,6 +1,7 @@
 package io.localcodex.agent.ui
 
 import io.localcodex.agent.accessibility.LaunchableApplication
+import io.localcodex.agent.accessibility.ManualClickTarget
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -177,6 +178,8 @@ data class AgentUiState(
     val screenAppsBusy: Boolean = false,
     val screenSelectedApp: LaunchableApplication? = null,
     val screenPreview: String? = null,
+    val screenReviewId: String? = null,
+    val screenClickTargets: List<ManualClickTarget> = emptyList(),
     val workspaceFiles: List<AgentWorkspaceFile> = emptyList(),
     val workspaceSelectedPath: String? = null,
     val workspacePreview: String? = null,
@@ -238,6 +241,7 @@ data class AgentScreenActions(
     val onGitHubLoadEditFile: () -> Unit = {},
     val onGitHubPrepareCommit: () -> Unit = {},
     val onGitHubPrepareDispatch: () -> Unit = {},
+    val onGitHubPrepareDurableDispatch: () -> Unit = {},
     val onGitHubSelectRun: (AgentGitHubRun) -> Unit = {},
     val onGitHubDownloadArtifact: (AgentGitHubArtifact) -> Unit = {},
     val onGitHubJobLog: (AgentGitHubJob) -> Unit = {},
@@ -248,6 +252,8 @@ data class AgentScreenActions(
     val onOpenSelectedApp: () -> Unit = {},
     val onPrepareScreenPreview: () -> Unit = {},
     val onConsumeScreenPreview: () -> Unit = {},
+    val onArmScreenClick: (ManualClickTarget) -> Unit = {},
+    val onCheckScreenClick: () -> Unit = {},
     val onClearScreenPreview: () -> Unit = {},
     val onImportWorkspaceFile: () -> Unit = {},
     val onWorkspaceFileSelect: (AgentWorkspaceFile) -> Unit = {},
@@ -871,7 +877,8 @@ private fun GitHubManualEditor(state: AgentUiState, actions: AgentScreenActions)
             Text("Запуск Actions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             OutlinedTextField(state.githubWorkflow, actions.onGitHubWorkflowChange, Modifier.fillMaxWidth(), label = { Text("Workflow (ID или имя файла)") }, singleLine = true, enabled = enabled)
             OutlinedTextField(state.githubDispatchRef, actions.onGitHubDispatchRefChange, Modifier.fillMaxWidth(), label = { Text("Ветка или тег") }, singleLine = true, enabled = enabled)
-            Button(onClick = actions.onGitHubPrepareDispatch, enabled = enabled && state.githubWorkflow.isNotBlank() && state.githubDispatchRef.isNotBlank()) { Text("Подготовить запуск") }
+            Button(onClick = actions.onGitHubPrepareDurableDispatch, enabled = enabled && state.githubWorkflow.isNotBlank() && state.githubDevBranch.isNotBlank()) { Text("Подготовить точный запуск") }
+            OutlinedButton(onClick = actions.onGitHubPrepareDispatch, enabled = enabled && state.githubWorkflow.isNotBlank() && state.githubDevBranch.isNotBlank()) { Text("Ручной запуск без корреляции") }
             state.githubWriteStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
     }
@@ -934,6 +941,7 @@ private fun WorkspacePage(state: AgentUiState, actions: AgentScreenActions) {
 @Composable
 private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
     val validPackage = state.screenSelectedApp!=null && state.screenSelectedApp in state.screenApps
+    var clickTarget by remember(state.screenReviewId){ mutableStateOf<ManualClickTarget?>(null) }
     var pickerOpen by remember { mutableStateOf(false) }
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -951,7 +959,7 @@ private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
         }
         item {
             Text("Ручной предпросмотр экрана", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            Text("Только локальный просмотр доступного текста одного выбранного приложения. Нет автоматического управления, захвата в фоне или передачи данных модели.")
+            Text("Локальный предпросмотр и одно подтверждённое нажатие в выбранном приложении. Без фонового захвата, автодействий или передачи данных модели.")
             Text(state.screenStatus, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OutlinedButton(onClick = actions.onOpenAccessibilitySettings) { Text("Открыть настройки специальных возможностей") }
         }
@@ -975,8 +983,18 @@ private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
                     Text("2. В течение 60 секунд откройте именно это приложение и вручную нажмите системную кнопку специальных возможностей. При необходимости сначала назначьте Local Codex на эту кнопку в настройках Android.")
                     Text("3. Вернитесь сюда, чтобы получить одно сохранённое представление текста (не позднее 120 секунд).")
                     Button(onClick = actions.onConsumeScreenPreview) { Text("Показать полученный текст") }
+                    OutlinedButton(onClick = actions.onCheckScreenClick) { Text("Проверить результат нажатия") }
                     OutlinedButton(onClick = actions.onClearScreenPreview) { Text("Отменить разрешение и очистить") }
                 }
+            }
+        }
+        if(state.screenClickTargets.isNotEmpty() && state.screenReviewId!=null) {
+            item {
+                Text("Одно ручное нажатие", style=MaterialTheme.typography.titleMedium, fontWeight=FontWeight.SemiBold)
+                Text("Выберите точную кнопку. После подтверждения вернитесь к тому же окну приложения через список недавних и нажмите системную кнопку специальных возможностей. Если окно изменилось, действие будет отклонено.")
+            }
+            items(state.screenClickTargets, key={it.id}) { target ->
+                OutlinedButton(onClick={clickTarget=target},enabled=validPackage && !state.busy && !state.githubBusy && state.confirmation==null, modifier=Modifier.fillMaxWidth()) { Text(target.label) }
             }
         }
         state.screenPreview?.let { preview ->
@@ -990,6 +1008,12 @@ private fun DevicePage(state: AgentUiState, actions: AgentScreenActions) {
                 }
             }
         }
+    }
+    clickTarget?.let{ target ->
+        AlertDialog(onDismissRequest={clickTarget=null},title={Text("Подтвердить одно нажатие?")},
+            text={Text("Приложение: ${state.screenSelectedApp?.label.orEmpty()}\nЭлемент: ${target.label}\nВ течение 30 секунд вернитесь к тому же окну и нажмите системную кнопку специальных возможностей. Само подтверждение ещё не нажимает кнопку.")},
+            confirmButton={TextButton(onClick={clickTarget=null;actions.onArmScreenClick(target)}){Text("Разрешить одно нажатие")}},
+            dismissButton={TextButton(onClick={clickTarget=null}){Text("Отмена")}})
     }
 }
 

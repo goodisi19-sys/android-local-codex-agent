@@ -62,6 +62,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var githubMutations: GitHubClient
     private lateinit var buildCoordinator: BuildCoordinator
     private var githubPending: GitHubMutationPreview? = null
+    private var githubBuildPending: BuildIntent? = null
+    private fun buildDispatcher()=DurableBuildDispatcher(buildCoordinator,githubMutations)
     @Volatile private var embedded: EmbeddedGenieX? = null
     @Volatile private var omni: OmniWorkerClient? = null
     private var omniEvidence: OmniSmokeEvidence? = null
@@ -178,7 +180,14 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme(colorScheme = if(state.darkTheme) darkColorScheme() else lightColorScheme()) {
                 AgentScreen(state, AgentScreenActions(
-                    onPageChange = { state = state.copy(page = it); if(it==AgentPage.Logs) refreshVerifiedReceipts() },
+                    onPageChange = {
+                        if(state.page==AgentPage.Device && it!=AgentPage.Device){
+                            VisibleScreenPreviewService.clearSelection()
+                            state=state.copy(screenPreview=null,screenReviewId=null,screenClickTargets=emptyList(),screenStatus="Предпросмотр очищен")
+                        }
+                        state=state.copy(page=it)
+                        if(it==AgentPage.Logs)refreshVerifiedReceipts()
+                    },
                     onDraftChange = { state = state.copy(draft = it) },
                     onCopy = { message ->
                         val copied=runCatching {
@@ -236,6 +245,7 @@ class MainActivity : ComponentActivity() {
                     onGitHubLoadEditFile = { loadEditFile() },
                     onGitHubPrepareCommit = { prepareGithubCommit() },
                     onGitHubPrepareDispatch = { prepareGithubDispatch() },
+                    onGitHubPrepareDurableDispatch = { prepareDurableDispatch() },
                     onGitHubSelectRun = { row -> githubArtifacts(row.id) },
                     onGitHubDownloadArtifact = { row -> downloadGithubArtifact(row.id) },
                     onGitHubJobLog = { row -> githubJobLog(row.id) },
@@ -245,7 +255,7 @@ class MainActivity : ComponentActivity() {
                     onScreenAppSelect = { app ->
                         if(!state.busy && !state.githubBusy && state.screenApps.contains(app)) {
                             VisibleScreenPreviewService.clearSelection()
-                            state=state.copy(screenSelectedApp=app,screenPackage=app.packageName,screenPreview=null,screenStatus="Приложение выбрано. Открывайте его только явной кнопкой.")
+                            state=state.copy(screenSelectedApp=app,screenPackage=app.packageName,screenPreview=null,screenReviewId=null,screenClickTargets=emptyList(),screenStatus="Приложение выбрано. Открывайте его только явной кнопкой.")
                         }
                     },
                     onOpenSelectedApp = {
@@ -259,10 +269,31 @@ class MainActivity : ComponentActivity() {
                     onPrepareScreenPreview = {
                         val selected=state.screenSelectedApp
                         val ok=selected!=null && state.screenApps.contains(selected) && VisibleScreenPreviewService.prepareManualPreview(selected.packageName)
-                        state=state.copy(screenStatus=if(ok) "Откройте выбранное приложение и нажмите системную кнопку специальных возможностей в течение 60 сек." else "Сервис или системная кнопка недоступны; проверьте настройки Android и выбранное приложение.",screenPreview=null)
+                        state=state.copy(screenStatus=if(ok) "Откройте выбранное приложение и нажмите системную кнопку специальных возможностей в течение 60 сек." else "Сервис или системная кнопка недоступны; проверьте настройки Android и выбранное приложение.",screenPreview=null,screenReviewId=null,screenClickTargets=emptyList())
                     },
-                    onConsumeScreenPreview = { val p = VisibleScreenPreviewService.consumePreview(); state = state.copy(screenPreview=p?.lines?.joinToString("\n"), screenStatus=if(p==null) "Нет доступного снимка. Повторите ручную подготовку." else "Получен локальный предпросмотр ${p.packageName}; не отправляется модели.") },
-                    onClearScreenPreview = { VisibleScreenPreviewService.clearSelection(); state=state.copy(screenPreview=null,screenStatus="Предпросмотр очищен") },
+                    onConsumeScreenPreview = {
+                        if(!state.busy && !state.githubBusy && state.confirmation==null) {
+                            val p=VisibleScreenPreviewService.consumePreview()
+                            val reviewed=p?.takeIf{it.packageName==state.screenSelectedApp?.packageName}
+                            if(reviewed==null)VisibleScreenPreviewService.clearSelection()
+                            state=state.copy(screenPreview=reviewed?.lines?.joinToString("\n"),screenReviewId=reviewed?.reviewId,screenClickTargets=reviewed?.clickTargets.orEmpty(),
+                                screenStatus=if(reviewed==null)"Нет доступного снимка. Повторите ручную подготовку." else "Получен локальный предпросмотр ${reviewed.packageName}; не отправляется модели.")
+                        }
+                    },
+                    onArmScreenClick = { target ->
+                        val pkg=state.screenSelectedApp?.packageName
+                        val review=state.screenReviewId
+                        val ok=!state.busy && !state.githubBusy && state.confirmation==null && pkg!=null && review!=null &&
+                            state.screenClickTargets.contains(target) && VisibleScreenPreviewService.armManualClick(pkg,review,target.id)
+                        if(!ok)VisibleScreenPreviewService.clearSelection()
+                        state=state.copy(screenReviewId=null,screenClickTargets=emptyList(),screenStatus=if(ok)
+                            "Разрешено одно нажатие «${target.label}». Вернитесь к тому же окну через недавние приложения и нажмите системную кнопку в течение 30 сек." else "Снимок устарел или действие недоступно. Повторите предпросмотр.")
+                    },
+                    onCheckScreenClick = {
+                        val result=VisibleScreenPreviewService.consumeClickResult()
+                        state=state.copy(screenStatus=when(result){true->"Android принял одно нажатие. Проверьте результат в выбранном приложении.";false->"Нажатие отклонено: окно или элемент изменились.";null->"Нет нового подтверждённого результата. Разрешение одноразовое."})
+                    },
+                    onClearScreenPreview = { VisibleScreenPreviewService.clearSelection(); state=state.copy(screenPreview=null,screenReviewId=null,screenClickTargets=emptyList(),screenStatus="Предпросмотр очищен") },
                     onClearChat = { clearChat() },
                     onImportWorkspaceFile = { if(!state.busy && !state.githubBusy && state.confirmation==null && !importInFlight && exportSource==null) { importInFlight=true; importPicker.launch(arrayOf("*/*")) } },
                     onWorkspaceFileSelect = { row -> selectWorkspaceFile(row.path) },
@@ -312,10 +343,59 @@ class MainActivity : ComponentActivity() {
     private fun prepareGithubDispatch() {
         val repo=selectedRepo() ?: return; val branch=state.githubDispatchRef.trim().ifBlank { state.githubDevBranch.trim() }; val workflow=state.githubWorkflow.trim()
         if(branch != state.githubDevBranch.trim()) {state=state.copy(githubWriteStatus="Выберите точно ту же рабочую ветку.");return}
-        prepareGithub { githubMutations.prepareDispatch(repo,workflow,branch) }
+        prepareGithub {
+            // A manual launch is a different mode, not a bypass for an unresolved durable POST.
+            val tracked=buildCoordinator.current()
+            require(tracked==null || tracked.scope.event!="workflow_dispatch" ||
+                tracked.state in setOf(BuildIntentState.SUCCEEDED,BuildIntentState.FAILED,BuildIntentState.ABANDONED)) {
+                "Resolve saved dispatch before another launch"
+            }
+            githubMutations.prepareDispatch(repo,workflow,branch)
+        }
+    }
+    private fun prepareDurableDispatch() {
+        val repo=selectedRepo() ?: return
+        val branch=state.githubDevBranch.trim()
+        val workflow=state.githubWorkflow.trim()
+        if(state.githubDispatchRef.trim().ifBlank{branch}!=branch){state=state.copy(githubWriteStatus="Выберите точно ту же рабочую ветку.");return}
+        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null || githubBuildPending!=null || importInFlight || exportSource!=null) return
+        state=state.copy(githubBusy=true,githubWriteStatus="Проверка точного workflow и SHA…")
+        uiScope.launch {
+            val intent=withContext(Dispatchers.IO){runCatching{buildDispatcher().prepare(repo,workflow,branch)}.getOrNull()}
+            state=state.copy(githubBusy=false)
+            if(intent==null){state=state.copy(githubWriteStatus="Точный запуск недоступен: проверьте opt-in codex_request_id, ветку, права и сохранённое наблюдение. Не повторяйте неизвестный запуск.");return@launch}
+            if(selectedRepo()!=repo || state.githubDevBranch.trim()!=branch || state.githubWorkflow.trim()!=workflow){
+                withContext(Dispatchers.IO){runCatching{buildDispatcher().cancel(intent)}}
+                return@launch
+            }
+            githubBuildPending=intent
+            showConfirmation(AgentConfirmation(intent.taskId.toString(),"Подтверждение точного запуска",
+                "Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nSHA: ${intent.scope.headSha}\nWorkflow: $workflow\nИдентификатор: ${intent.taskId}\nРезультат сборки будет проверен отдельно; неизвестный запрос не повторяется."))
+        }
+    }
+    private fun cancelDurablePreview() {
+        val frozen=githubBuildPending ?: return
+        githubBuildPending=null
+        uiScope.launch(Dispatchers.IO){runCatching{buildDispatcher().cancel(frozen)}}
+    }
+    private fun confirmDurableDispatch(intent:BuildIntent) {
+        githubBuildPending=null
+        state=state.copy(confirmation=null,githubBusy=true,githubWriteStatus="Отправка подтверждённого запуска…")
+        checkpoint(TaskPhase.RUNNING)
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){runCatching{buildDispatcher().submit(intent,destroying::get)}.getOrNull()}
+            val status=when(result?.post){
+                DispatchOutcome.ACCEPTED -> "GitHub принял запрос. Сборка ещё не подтверждена."
+                DispatchOutcome.REJECTED -> "GitHub отклонил запрос. Проверьте статус."
+                else -> "Статус отправки не подтверждён; повтор запрещён. Проверьте сохранённое наблюдение."
+            }
+            state=state.copy(githubBusy=false,githubWriteStatus=status)
+            checkpoint(if(result?.post==DispatchOutcome.ACCEPTED)TaskPhase.COMPLETED else TaskPhase.INTERRUPTED)
+            githubExactBuild()
+        }
     }
     private fun prepareGithub(block: () -> GitHubMutationPreview) {
-        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null || exportSource!=null || importInFlight) return
+        if(state.githubBusy || state.busy || state.confirmation!=null || pending!=null || githubPending!=null || githubBuildPending!=null || exportSource!=null || importInFlight) return
         state=state.copy(githubBusy=true,githubWriteStatus="Получение точных данных для подтверждения…")
         uiScope.launch {
             val p=withContext(Dispatchers.IO) { runCatching { block() }.getOrNull() }
@@ -325,7 +405,7 @@ class MainActivity : ComponentActivity() {
             val detail=when(p) {
                 is GitHubMutationPreview.Branch -> "Создать ветку ${p.branch} от ${p.fromBranch}\nБазовый SHA: ${p.baseSha}"
                 is GitHubMutationPreview.Commit -> "Ветка: ${p.branch}\nФайл: ${p.path}\nSHA ветки: ${p.branchHeadSha}\nBase SHA: ${p.baseSha ?: "новый файл"}\nСообщение: ${p.message}\nБыло:\n${p.oldContent ?: "(нет файла)"}\nСтанет:\n${p.content}"
-                is GitHubMutationPreview.Dispatch -> "Запустить ${p.workflow}\nВетка: ${p.branch}\nSHA: ${p.baseSha}"
+                is GitHubMutationPreview.Dispatch -> "Обычный запуск ${p.workflow} без точной корреляции результата\nВетка: ${p.branch}\nSHA: ${p.baseSha}\nПосле отправки проверяйте Actions вручную; неизвестный запрос не повторяйте."
             }
             showConfirmation(AgentConfirmation(p.token,"Подтверждение действия GitHub","Репозиторий: ${p.repo.owner}/${p.repo.name}\n$detail"))
         }
@@ -442,8 +522,16 @@ class MainActivity : ComponentActivity() {
                 val client=GitHubClient(githubTokens)
                 val head=client.branchHeadSha(repo,branch)
                 val path=".github/workflows/$workflow"
-                val scope=BuildRunScope(repo,branch,head.sha,path,"push",java.time.Instant.EPOCH)
                 val previous=buildCoordinator.current()
+                if(previous!=null && previous.scope.event=="workflow_dispatch" && previous.scope.repo==repo &&
+                    previous.scope.branch==branch && previous.scope.workflow==path && previous.state!=BuildIntentState.ABANDONED){
+                    val correlated=buildDispatcher().reconcile(previous.taskId)
+                    return@runCatching "Workflow: $workflow\nSHA: ${previous.scope.headSha}\nСостояние: ${correlated.state}" +
+                        (correlated.bound?.let{"\nRun #${it.id}, попытка ${it.attempt}"} ?: "") +
+                        (if(head.sha!=previous.scope.headSha)"\nВетка изменилась: результат для прежнего SHA." else "") +
+                        "\nПроверка сохранённого запуска; POST не повторяется."
+                }
+                val scope=BuildRunScope(repo,branch,head.sha,path,"push",java.time.Instant.EPOCH)
                 val same=previous?.scope?.let{it.repo==repo && it.branch==branch && it.headSha==head.sha && it.workflow==path && it.event=="push"}==true &&
                     previous?.state!=BuildIntentState.ABANDONED
                 val intent=if(same) previous!! else {
@@ -495,7 +583,7 @@ class MainActivity : ComponentActivity() {
             val rows=result.getOrDefault(emptyList())
             val selected=state.screenSelectedApp?.takeIf{it in rows}
             if(selected==null) VisibleScreenPreviewService.clearSelection()
-            state=state.copy(screenAppsBusy=false,screenApps=rows,screenSelectedApp=selected,screenPackage=selected?.packageName.orEmpty(),
+            state=state.copy(screenAppsBusy=false,screenApps=rows,screenSelectedApp=selected,screenPackage=selected?.packageName.orEmpty(),screenReviewId=if(selected==null)null else state.screenReviewId,screenClickTargets=if(selected==null)emptyList() else state.screenClickTargets,
                 screenStatus=if(result.isSuccess) "Выберите приложение из доступных в Android." else "Не удалось прочитать список приложений.")
         }
     }
@@ -633,7 +721,7 @@ class MainActivity : ComponentActivity() {
     }
     private fun checkpoint(phase: TaskPhase) { uiScope.launch(sessionIO) { runCatching { sessions.checkpoint(phase) } } }
     private fun send(text: String) {
-        if (state.busy || state.githubBusy || state.testingApi || state.benchmarking || state.omniProbing || state.embeddedLoading || state.confirmation != null || pending!=null || githubPending!=null || exportSource!=null || importInFlight || clearingChat || text.isBlank()) return
+        if (state.busy || state.githubBusy || state.testingApi || state.benchmarking || state.omniProbing || state.embeddedLoading || state.confirmation != null || pending!=null || githubPending!=null || githubBuildPending!=null || exportSource!=null || importInFlight || clearingChat || text.isBlank()) return
         val history=state.messages.takeLast(12).map {
             val value=if(!it.fromUser && it.text.startsWith(DIRECT_RESULT_PREFIX)) "Локальный инструмент чтения завершён; данные не добавлены в историю модели." else it.text
             ChatMessage(if(it.fromUser) "user" else "assistant",value)
@@ -692,7 +780,7 @@ class MainActivity : ComponentActivity() {
     private fun run(text: String, c: ChatClient, history: List<ChatMessage>) {
         val repo=selectedRepo()
         val adapter = if(state.githubAgentEnabled && state.githubLogin!=null && repo!=null) {
-            runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim(),state.githubBaseBranch.trim(),state.githubWorkflow.trim()) }.getOrNull()
+            runCatching { GitHubScopedTools(GitHubClient(githubTokens),repo,state.githubDevBranch.trim(),state.githubBaseBranch.trim(),state.githubWorkflow.trim(),buildDispatcher()) }.getOrNull()
         } else null
         val taskId=UUID.randomUUID().toString()
         val loop = BoundedAgentLoop(c, workspace, maxTokensPerStep=(c as? OmniWorkerClient)?.maxOutputTokens ?: 700, scopedTools=adapter,receiptTaskId=taskId,receiptSink={receiptJournal.record(it)},terminal=safeTerminal)
@@ -747,7 +835,7 @@ class MainActivity : ComponentActivity() {
     // A queued click from an older dialog cannot approve/reject a newer pending operation.
     // The opaque request token is not displayed, persisted, or included in model messages.
     private fun matchesConfirmation(id: String): Boolean =
-        matchesConfirmationIdentity(id,state.confirmation?.id,pending?.token,githubPending?.token)
+        matchesConfirmationIdentity(id,state.confirmation?.id,pending?.token,githubPending?.token ?: githubBuildPending?.taskId?.toString())
 
     private fun showConfirmation(confirmation: AgentConfirmation) {
         confirmationExpiryJob?.cancel()
@@ -764,12 +852,14 @@ class MainActivity : ComponentActivity() {
         confirmationExpiryJob = null
         val expiredTask = pending?.takeIf { it.token == id }
         val expiredGithub = githubPending?.takeIf { it.token == id }
+        val expiredBuild=githubBuildPending?.takeIf{it.taskId.toString()==id}
+        if(expiredBuild!=null)cancelDurablePreview()
         expiredTask?.let { it.loop.reject(it.token); pending = null }
         expiredGithub?.let { githubMutations.rejectPreview(it.token); githubPending = null }
         state = state.copy(
             confirmation = null,
             tasks = state.tasks.map { if (it.id == expiredTask?.taskId) it.copy(state = "Истекло") else it },
-            githubWriteStatus = if (expiredGithub != null) "Срок подтверждения истёк. Подготовьте действие заново." else state.githubWriteStatus
+            githubWriteStatus = if (expiredGithub != null || expiredBuild!=null) "Срок подтверждения истёк. Подготовьте действие заново." else state.githubWriteStatus
         )
         checkpoint(TaskPhase.INTERRUPTED)
         append("Срок подтверждения истёк. Действие не выполнено; подготовьте его заново.", false)
@@ -782,6 +872,7 @@ class MainActivity : ComponentActivity() {
         val rejected = pending
         rejected?.let { it.loop.reject(it.token) }
         githubPending?.let { githubMutations.rejectPreview(it.token) }
+        cancelDurablePreview()
         pending = null
         githubPending = null
         state = state.copy(confirmation = null, tasks = state.tasks.map {
@@ -795,11 +886,12 @@ class MainActivity : ComponentActivity() {
         if (!matchesConfirmation(id)) return
         confirmationExpiryJob?.cancel()
         confirmationExpiryJob = null
-        if(pending!=null && githubPending!=null) {
+        if(listOf(pending!=null,githubPending!=null,githubBuildPending!=null).count{it}>1) {
             pending?.let{it.loop.reject(it.token)}; githubPending?.let{githubMutations.rejectPreview(it.token)}
-            pending=null;githubPending=null;state=state.copy(confirmation=null)
+            pending=null;githubPending=null;cancelDurablePreview();state=state.copy(confirmation=null)
             append("Конфликт подтверждений. Оба действия отменены.",false);return
         }
+        githubBuildPending?.takeIf{it.taskId.toString()==id}?.let{confirmDurableDispatch(it);return}
         githubPending?.takeIf { it.token == id }?.let { confirmGithub(it); return }
         val p = pending?.takeIf { it.token == id } ?: return
         pending=null
@@ -927,14 +1019,17 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onDestroy() {
+        VisibleScreenPreviewService.clearSelection()
         destroying.set(true)
         val oldOmni=detachOmni(); val old=detachGenieX()
         stopped?.set(true); downloadStop.set(true);hardwareProbeCancel.set(true)
         val activeProbe=hardwareProbeRuntime.get()
         val loop=activeLoop
+        val unclaimedBuild=githubBuildPending
+        githubBuildPending=null
         pending?.let { it.loop.reject(it.token) }; githubPending?.let { githubMutations.rejectPreview(it.token) }
         uiScope.cancel()
-        Thread { runCatching{loop?.cancelTransport()}; runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
+        Thread { runCatching{unclaimedBuild?.let{buildDispatcher().cancel(it)}};runCatching{loop?.cancelTransport()}; runCatching { if(activeProbe!=null) runBlocking{activeProbe.stopGeneration()} }; runCatching { oldOmni?.close() }; runCatching { old?.close() } }.start()
         super.onDestroy()
     }
 }

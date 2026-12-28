@@ -98,6 +98,11 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/real-model-evidence"
           systemctl show localcodex-llama -p MemoryMax -p MemorySwapMax -p MemoryCurrent -p MemoryPeak > "$RUNNER_TEMP/real-model-evidence/host-memory-end.txt" || true
+          pid="$(systemctl show localcodex-llama -p MainPID --value || true)"
+          if [ -n "$pid" ] && [ "$pid" != 0 ]; then
+            grep -E '^Vm(HWM|RSS|Peak):' "/proc/$pid/status" > "$RUNNER_TEMP/real-model-evidence/host-process-memory.txt" || true
+            sudo cat "/proc/$pid/smaps_rollup" > "$RUNNER_TEMP/real-model-evidence/host-process-pss.txt" || true
+          fi
           adb shell cat /proc/meminfo > "$RUNNER_TEMP/real-model-evidence/android-memory-end.txt" || true
           adb shell dumpsys meminfo io.localcodex.agent.smoke > "$RUNNER_TEMP/real-model-evidence/android-app-memory.txt" || true
           adb logcat -d -s RealInferenceTest:I > "$RUNNER_TEMP/real-model-evidence/metrics.txt" || true

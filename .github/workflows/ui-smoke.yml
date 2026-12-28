@@ -2,7 +2,7 @@ name: Emulator UI smoke (synthetic model)
 on:
   workflow_dispatch:
   push:
-    branches: ['dev/ui-smoke/**']
+    branches: ['dev/ui-smoke/**', 'dev/real-inference/**']
 permissions:
   contents: read
 jobs:

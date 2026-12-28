@@ -16,6 +16,7 @@ class GitHubScopedTools(
     private val branch: String,
     private val baseBranch: String? = null,
     private val selectedWorkflow:String? = null,
+    private val dispatcher: DurableBuildDispatcher? = null,
 ) : ScopedAgentTools {
     init { require(branch.isNotBlank() && branch.lowercase() !in setOf("main","master")) }
 
@@ -80,6 +81,17 @@ class GitHubScopedTools(
     override fun buildStatus():String {
         val workflow=selectedWorkflow?.trim()?.takeIf{it.matches(Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\.ya?ml"))}
             ?: return "Select a workflow file (such as android.yml) first."
+        val durable=dispatcher
+        val tracked=durable?.current()
+        if(durable!=null && tracked!=null && tracked.scope.event=="workflow_dispatch" &&
+            tracked.scope.repo==repo && tracked.scope.branch==branch && tracked.scope.workflow==".github/workflows/$workflow") {
+            val result=durable.reconcile(tracked.taskId)
+            val current=client.branchHeadSha(repo,branch)
+            return boundedStatus("Confirmed dispatch observation: $workflow\nSHA: ${result.scope.headSha}\nState: ${result.state}" +
+                (result.bound?.let{"\nRun #${it.id}, attempt ${it.attempt}"} ?: "") +
+                (if(current.sha!=result.scope.headSha) "\nBranch has moved; result is for earlier SHA." else "") +
+                "\nObservation only; never retry uncertain dispatch.")
+        }
         val head=client.branchHeadSha(repo,branch)
         val scope=BuildRunScope(repo,branch,head.sha,".github/workflows/$workflow","push",java.time.Instant.EPOCH)
         val result=ExactBuildCorrelator.select(scope,client.exactWorkflowRuns(scope))
@@ -132,6 +144,22 @@ class GitHubScopedTools(
 
     override fun prepareDispatch(workflow: String): ScopedMutation {
         require(workflow.matches(Regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")) && (workflow.endsWith(".yml") || workflow.endsWith(".yaml")))
+        val durable=dispatcher
+        if(durable!=null) {
+            require(workflow==selectedWorkflow?.trim()){"Workflow must match the user-selected workflow"}
+            val intent=durable.prepare(repo,workflow,branch)
+            try {
+                val text="Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nSHA: ${intent.scope.headSha}\nWorkflow: $workflow\nИдентификатор запуска: ${intent.taskId}\nЗапуск требует точного результата по SHA; повтор неизвестного запроса запрещён."
+                require(SecretRedactor.redact(text)==text)
+                return ScopedMutation(text,commit={ cancelled ->
+                    val result=durable.submit(intent,cancelled)
+                    check(result.post==DispatchOutcome.ACCEPTED){"Dispatch status uncertain or rejected; reconcile without repeating"}
+                    "GitHub API принял запрос запуска $workflow для SHA ${intent.scope.headSha}. Результат сборки ещё не подтверждён; проверяйте repo.build_status."
+                },revoke={runCatching{durable.cancel(intent)}})
+            } catch(e:Exception) {
+                runCatching{durable.cancel(intent)};throw e
+            }
+        }
         val preview = client.prepareDispatch(repo, workflow, branch)
         val text = "Репозиторий: ${repo.owner}/${repo.name}\nВетка: $branch\nSHA: ${preview.baseSha}\nWorkflow: $workflow\nВходные параметры: отсутствуют"
         return ScopedMutation(text, commit = { cancelled -> execute(preview, cancelled) }, revoke = { client.rejectPreview(preview.token) })

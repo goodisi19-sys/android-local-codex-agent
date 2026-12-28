@@ -43,6 +43,22 @@ class RuntimeRamGuardTest {
         }
     }
 
+    @Test fun availableRamIsReevaluatedAfterAndroidReclaimsMemory() {
+        val threshold = 512*mib
+        val underPressure = RuntimeMemory(3_000_000_000L, threshold, true)
+        val recovered = RuntimeMemory(8*mib*1024, threshold, false)
+        val nearFull = RuntimeMemory(10*mib*1024 + 512*mib, threshold, false)
+        assertFalse(RuntimeRamGuard.mayLoad(primary, underPressure))
+        assertTrue(RuntimeRamGuard.mayLoad(primary, recovered))
+        assertEquals(4096, RuntimeRamGuard.contextTokens(primary, recovered))
+        // Resource fit and runtime compatibility are separate. Do not mark an
+        // unsupported model runnable merely because a high-memory profile fits.
+        assertFalse(RuntimeRamGuard.mayLoad(ModelCatalog.minicpm15b, recovered))
+        assertTrue(RuntimeRamGuard.mayLoad(ModelCatalog.minicpm15b, nearFull))
+        assertFalse(ModelCatalog.minicpm15b.canLoad)
+        assertFalse(RuntimeRamGuard.mayLoad(ModelCatalog.qwen4moe, nearFull))
+    }
+
     @Test fun smallerFallbackCanFitWhenPrimaryCannot() {
         val memory = RuntimeMemory(2684354560L, 512*mib, false)
         assertFalse(RuntimeRamGuard.mayLoad(primary, memory))

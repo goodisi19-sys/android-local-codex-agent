@@ -44,6 +44,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var sessions: SessionStore
     private val sessionIO = Dispatchers.IO.limitedParallelism(1)
     private lateinit var modelStore: ModelStore
+    private lateinit var routeStore: MeasuredRouteStore
+    private val verifiedSpecs = mutableSetOf<String>()
     private lateinit var githubTokens: AndroidKeystoreTokenStore
     private lateinit var githubMutations: GitHubClient
     private var githubPending: GitHubMutationPreview? = null
@@ -92,10 +94,11 @@ class MainActivity : ComponentActivity() {
         workspace = WorkspaceTools(workspaceDir)
         sessions = SessionStore(File(noBackupFilesDir, "local-agent-session"))
         modelStore = ModelStore(File(filesDir, "models"))
+        routeStore=MeasuredRouteStore(applicationContext)
         githubTokens = AndroidKeystoreTokenStore(applicationContext)
         githubMutations = GitHubClient(githubTokens)
         val prefs = getSharedPreferences("settings", MODE_PRIVATE)
-        state = state.copy(modelOptions=ModelCatalog.models.map { m -> AgentModelOption(m.id,m.label,"${m.compatibility} · ${m.license}",m.totalBytes,m.canLoad,m.assets.joinToString("\n"){ it.source },if(m.canLoad)null else m.reason) }, embeddedModelId=prefs.getString("embeddedModel",ModelCatalog.qwen4b.id) ?: ModelCatalog.qwen4b.id, embeddedBackend=prefs.getString("embeddedBackend","CPU") ?: "CPU", deviceDetails = deviceInfo(), githubTokenStored = runCatching { githubTokens.token()!=null }.getOrDefault(false), endpoint = prefs.getString("endpoint", "http://127.0.0.1:8080") ?: "", modelId = prefs.getString("model", "") ?: "", darkTheme = prefs.getBoolean("dark", true))
+        state = state.copy(autoRouting=prefs.getBoolean("autoRouting",true), modelOptions=ModelCatalog.models.map { m -> AgentModelOption(m.id,m.label,"${m.compatibility} · ${m.license}",m.totalBytes,m.canLoad,m.assets.joinToString("\n"){ it.source },if(m.canLoad)null else m.reason) }, embeddedModelId=prefs.getString("embeddedModel",ModelCatalog.qwen4b.id) ?: ModelCatalog.qwen4b.id, embeddedBackend=prefs.getString("embeddedBackend","CPU") ?: "CPU", deviceDetails = deviceInfo(), githubTokenStored = runCatching { githubTokens.token()!=null }.getOrDefault(false), endpoint = prefs.getString("endpoint", "http://127.0.0.1:8080") ?: "", modelId = prefs.getString("model", "") ?: "", darkTheme = prefs.getBoolean("dark", true))
         uiScope.launch {
             val prior=withContext(sessionIO) { runCatching { sessions.restore() }.getOrNull() }
             if (state.messages.isEmpty() && prior != null) {
@@ -104,6 +107,13 @@ class MainActivity : ComponentActivity() {
             }
         }
         verifySelected()
+        uiScope.launch {
+            val other=ModelCatalog.models.filter{it.canLoad && it.id!=state.embeddedModelId}
+            for(spec in other) {
+                val valid=withContext(Dispatchers.IO){runCatching{ modelStore.verifiedModel(spec)!=null }.getOrDefault(false)}
+                if(valid) verifiedSpecs.add(spec.id)
+            }
+        }
         refreshWorkspace()
         setContent {
             MaterialTheme(colorScheme = if(state.darkTheme) darkColorScheme() else lightColorScheme()) {
@@ -123,22 +133,23 @@ class MainActivity : ComponentActivity() {
                     onTestApi = { testApi() },
                     onRuntimeModeChange = { state = state.copy(runtimeMode = it) },
                     onDownloadModel = { downloadModel() },
+                    onAutoRoutingChange = { enabled -> if(!state.busy && !state.embeddedLoading && !state.benchmarking && !state.downloadingModel) { state=state.copy(autoRouting=enabled,routingStatus=if(enabled) "Автовыбор только по подтверждённым тестам" else "Ручной выбор");prefs.edit().putBoolean("autoRouting",enabled).apply() } },
                     onRemoveModel = { removeModel() },
                     onCancelDownload = { downloadStop.set(true); state = state.copy(embeddedStatus = "Остановка загрузки…") },
                     onLoadEmbeddedModel = { loadEmbedded() },
                     onEmbeddedModelChange = { id -> if(ModelCatalog.models.any { it.id==id }) { prefs.edit().putString("embeddedModel",id).apply(); changeEmbedded(id,state.embeddedBackend) } },
                     onEmbeddedBackendChange = { name -> if(name in setOf("CPU","GPU")) { prefs.edit().putString("embeddedBackend",name).apply(); changeEmbedded(state.embeddedModelId,name) } },
                     onBenchmarkEmbedded = { benchmarkEmbedded() },
-                    onGitHubAgentEnabled = { enabled -> if(!state.busy && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
+                    onGitHubAgentEnabled = { enabled -> if(!state.busy && !state.embeddedLoading && state.githubLogin!=null && selectedRepo()!=null && state.githubDevBranch.isNotBlank() && state.githubDevBranch!=state.githubBaseBranch && state.githubDevBranch.lowercase() !in setOf("main","master")) state=state.copy(githubAgentEnabled=enabled) },
                     onGitHubConnect = { credential -> connectGithub(credential) },
                     onGitHubTest = { connectGithub(null) },
-                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
-                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null); githubRuns() } },
+                    onGitHubDisconnect = { if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { githubPending?.let { githubMutations.rejectPreview(it.token) }; githubPending=null; githubTokens.clear(); state = state.copy(githubAgentEnabled=false,githubTokenStored=false, githubLogin=null,githubStatus="GitHub отключён",githubRepos=emptyList(),githubSelectedRepo=null,githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubEditPath="",githubArtifacts=emptyList(),githubSelectedRunId=null,githubWorkflow="",githubDispatchRef="",githubWriteStatus=null) } },
+                    onGitHubSelectRepo = { repo -> if(!state.busy && !state.githubBusy && !state.embeddedLoading && state.confirmation==null) { state = state.copy(githubAgentEnabled=false,githubSelectedRepo=repo.fullName,githubBaseBranch=repo.detail.removePrefix("Ветка: "), githubDevBranch="dev/local-codex", githubRuns=emptyList(),githubFileText=null,githubOldContent=null,githubNewContent="",githubArtifacts=emptyList(),githubSelectedRunId=null); githubRuns() } },
                     onGitHubRefreshRuns = { githubRuns() },
                     onGitHubFilePathChange = { state = state.copy(githubFilePath=it,githubFileText=null) },
                     onGitHubReadFile = { githubFile() },
-                    onGitHubBaseBranchChange = { if(!state.busy && !state.githubBusy) state = state.copy(githubAgentEnabled=false,githubBaseBranch=it) },
-                    onGitHubDevBranchChange = { if(!state.busy && !state.githubBusy) state = state.copy(githubAgentEnabled=false,githubDevBranch=it,githubOldContent=null,githubNewContent="") },
+                    onGitHubBaseBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubBaseBranch=it) },
+                    onGitHubDevBranchChange = { if(!state.busy && !state.githubBusy && !state.embeddedLoading) state = state.copy(githubAgentEnabled=false,githubDevBranch=it,githubOldContent=null,githubNewContent="") },
                     onGitHubEditPathChange = { state = state.copy(githubEditPath=it,githubOldContent=null,githubNewContent="") },
                     onGitHubNewContentChange = { state = state.copy(githubNewContent=it) },
                     onGitHubCommitMessageChange = { state = state.copy(githubCommitMessage=it) },
@@ -329,6 +340,7 @@ class MainActivity : ComponentActivity() {
         state=state.copy(embeddedInstalled=false,modelTotalBytes=spec.totalBytes,modelDownloadedBytes=0,embeddedStatus="Проверка модели…")
         uiScope.launch {
             val file = withContext(Dispatchers.IO) { runCatching { modelStore.verifiedModel(spec) }.getOrNull() }
+            if(file!=null) verifiedSpecs.add(spec.id) else verifiedSpecs.remove(spec.id)
             if(spec.id==state.embeddedModelId) state=state.copy(embeddedInstalled=file!=null,modelDownloadedBytes=if(file!=null) spec.totalBytes else 0,embeddedStatus=if(file!=null) "Вес и SHA-256 подтверждены; загрузите в память" else "Модель не установлена")
         }
     }
@@ -348,7 +360,8 @@ class MainActivity : ComponentActivity() {
         state=state.copy(benchmarking=true,benchmarkSummary=null)
         uiScope.launch {
             val r=withContext(Dispatchers.IO) { runCatching { model.benchmark(applicationContext) }.getOrNull() }
-            state=state.copy(benchmarking=false,benchmarkSummary=r?.copyReport() ?: "Тест завершился ошибкой")
+            val evidence=withContext(Dispatchers.IO){ r?.let{ result -> ModelCatalog.models.firstOrNull{ it.id==result.modelId }?.let{ spec->runCatching{routeStore.record(spec,result)}.getOrNull()} } }
+            state=state.copy(benchmarking=false,benchmarkSummary=r?.copyReport() ?: "Тест завершился ошибкой",routingStatus=if(evidence?.validated==true) "Профиль прошёл тесты и доступен автовыбору." else "Профиль не прошёл все тесты; автовыбор не будет его использовать.")
         }
     }
     private fun client(): ChatClient {
@@ -376,10 +389,44 @@ class MainActivity : ComponentActivity() {
         val history=state.messages.takeLast(12).map { ChatMessage(if(it.fromUser) "user" else "assistant",it.text) }
         append(text, true)
         state = state.copy(draft = "")
+        if(state.runtimeMode==AgentRuntimeMode.Embedded && state.autoRouting) {
+            val choices=MeasuredModelSelector.ranked(text,ModelCatalog.models.filter{it.id in verifiedSpecs},routeStore.records())
+            val decision=choices.firstOrNull()
+            if(decision!=null) {
+                val current=embedded
+                state=state.copy(routingStatus=decision.reason)
+                if(current==null || current.modelId!=decision.spec.id || current.requestedBackend!=decision.backend) {
+                    routeLoadThenRun(choices,text,history)
+                    return
+                }
+            } else state=state.copy(routingStatus="Нет проверенных установленных профилей для автовыбора; используется ручной.")
+        }
         val c = try { client() } catch (_:Exception) {
             append(if (state.runtimeMode == AgentRuntimeMode.Embedded) "Откройте «Модели», скачайте и загрузите модель." else "Выберите идентификатор модели и адрес локального API в Настройках. Подключение не подтверждено.", false); return
         }
         run(text, c, history)
+    }
+    private fun routeLoadThenRun(choices: List<RouteDecision>,text:String,history:List<ChatMessage>) {
+        val first=choices.firstOrNull() ?: return
+        state=state.copy(embeddedLoading=true,embeddedReady=false,embeddedStatus="Автовыбор: загрузка ${first.spec.label}…",embeddedModelId=first.spec.id,embeddedBackend=first.backend.name,modelTotalBytes=first.spec.totalBytes)
+        val old=embedded;embedded=null
+        uiScope.launch {
+            val result=withContext(Dispatchers.IO){
+                runCatching { old?.close() }
+                var matched: Pair<RouteDecision,EmbeddedGenieX>?=null
+                for(decision in choices.take(2)) {
+                    val candidate=runCatching{EmbeddedGenieX.open(applicationContext,modelStore,decision.spec,decision.backend)}.getOrNull()
+                    if(candidate!=null){matched=decision to candidate;break}
+                }
+                matched
+            }
+            val chosen=result?.first ?: first
+            val loaded=result?.second
+            embedded=loaded
+            state=state.copy(embeddedLoading=false,embeddedReady=loaded!=null,embeddedInstalled=true,embeddedModelId=chosen.spec.id,embeddedBackend=chosen.backend.name,modelTotalBytes=chosen.spec.totalBytes,routingStatus=if(loaded!=null) chosen.reason else "Все проверенные варианты загрузки недоступны сейчас",embeddedStatus=if(loaded!=null)"Выбран профиль ${chosen.spec.label} / ${chosen.backend.name}" else "Не удалось загрузить проверенный профиль при текущем состоянии памяти")
+            if(loaded==null) append("Автовыбор не смог загрузить профиль. Попробуй освободить память или выбрать модель вручную.",false)
+            else run(text,loaded,history)
+        }
     }
     private fun run(text: String, c: ChatClient, history: List<ChatMessage>) {
         val repo=selectedRepo()
@@ -453,6 +500,7 @@ class MainActivity : ComponentActivity() {
         state=state.copy(embeddedLoading=true,embeddedReady=false)
         uiScope.launch {
             val ok=withContext(Dispatchers.IO){ runCatching { old?.close(); modelStore.remove(spec) }.getOrDefault(false) }
+            verifiedSpecs.remove(spec.id)
             state=state.copy(embeddedLoading=false,embeddedInstalled=false,modelDownloadedBytes=0,embeddedStatus=if(ok)"Модель удалена" else "Не удалось удалить все файлы")
             logEvent(if(ok)"INFO" else "ERROR","Удаление модели: ${spec.label}")
         }
@@ -471,6 +519,7 @@ class MainActivity : ComponentActivity() {
                     if (done-latest >= 8_000_000L || done==total) { latest = done; uiScope.launch { state = state.copy(modelDownloadedBytes=done, modelTotalBytes=total) } }
                 }
             }.isSuccess }
+            if(success) verifiedSpecs.add(spec.id)
             logEvent(if(success)"INFO" else "ERROR","Загрузка ${spec.label}: ${if(success)"SHA-256 проверен" else "не завершена"}")
             state = state.copy(downloadingModel=false,embeddedInstalled=success,embeddedStatus=if (success) "Все файлы скачаны, размер и SHA-256 подтверждены" else if(cancel.get()) "Загрузка отменена" else "Загрузка не удалась или контрольная сумма не совпала")
         }
@@ -483,6 +532,7 @@ class MainActivity : ComponentActivity() {
         uiScope.launch {
             val resolved = withContext(Dispatchers.IO) { runCatching { embedded?.close(); EmbeddedGenieX.open(applicationContext,modelStore,spec,backend) }.getOrNull() }
             embedded = resolved
+            if(resolved!=null) verifiedSpecs.add(spec.id)
             state = state.copy(embeddedLoading=false,embeddedReady=resolved != null,embeddedStatus=if(resolved != null) "Модель загружена; запрошен ${backend.name}, фактическое ускорение не доказано" else "Не удалось загрузить модель. Проверьте память и совместимость")
         }
     }

@@ -121,6 +121,8 @@ data class AgentUiState(
     val modelOptions: List<AgentModelOption> = emptyList(),
     val embeddedBackend: String = "CPU",
     val benchmarking: Boolean = false,
+    val autoRouting: Boolean = false,
+    val routingStatus: String = "Автовыбор использует только установленные профили, прошедшие реальные тесты.",
     val benchmarkSummary: String? = null,
     val githubBusy: Boolean = false,
     val githubAgentEnabled: Boolean = false,
@@ -178,6 +180,7 @@ data class AgentScreenActions(
     val onEmbeddedModelChange: (String) -> Unit = {},
     val onEmbeddedBackendChange: (String) -> Unit = {},
     val onBenchmarkEmbedded: () -> Unit = {},
+    val onAutoRoutingChange: (Boolean) -> Unit = {},
     val onClearChat: () -> Unit = {},
     val onGitHubAgentEnabled: (Boolean) -> Unit = {},
     val onGitHubConnect: (String) -> Unit = {},
@@ -450,6 +453,20 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = state.runtimeMode == AgentRuntimeMode.External, enabled = canChange, onClick = { actions.onRuntimeModeChange(AgentRuntimeMode.External) })
                 Column { Text("Внешний локальный API", style = MaterialTheme.typography.titleMedium); Text("localhost · параметры в настройках", style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Автовыбор по измерениям", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Только установленные профили с пройденными реальными тестами", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(checked = state.autoRouting, onCheckedChange = actions.onAutoRoutingChange, enabled = !state.busy && !state.embeddedLoading && !state.downloadingModel && !state.benchmarking)
+                    }
+                    Text(state.routingStatus, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
         item {

@@ -50,7 +50,15 @@ object ModelCatalog {
         label = "Qwen3-VL 4B Q4_K_M + mmproj", compatibility = "Экспериментальная: только скачивание", canLoad = false,
         reason = "Текстовые веса и Q8_0 vision-проектор скачиваются оба; vision inference в приложении ещё не реализован.",
         additionalAssets = listOf(ModelAsset("mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf", QWEN_VL + "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf", 453974304L, "30ba2c7dd3127a4561b6cba9d13d0f711c91bdb38742e2f56d73c8cb596bd06d")))
-    val models = listOf(qwen15b, qwen4b, minicpm15b, qwen4moe, qwenVl4b)
+    val minicpm2b = ModelSpec("minicpm5-2b-q4_k_m","MiniCPM5-2B-Q4_K_M.gguf",
+        "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/8ad02b786ab81e33d465e1c80562640c55ab2877/MiniCPM5-2B-Q4_K_M.gguf",
+        1561318368L,"ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",label="MiniCPM5 2B Q4_K_M",
+        compatibility="Экспериментальная: только скачивание",canLoad=false,reason="ARM64 runtime llama.cpp-omni собран отдельно; работа модели на устройстве ещё не подтверждена.")
+    val minicpmLco = ModelSpec("minicpm5-15b-a2.5b-q3-gud-lco","MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf",
+        "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF/resolve/14ca103cf45a13b7d4bc0be0bf1958e907a40821/MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf",
+        6819610624L,"eaf2ebe86871055a18785b2dc2ab57879db6da36bf6d01bf0a5742aef5870e17",label="MiniCPM5 15B/A2.5B Q3 LCO",
+        compatibility="Экспериментальная: только скачивание",canLoad=false,reason="Оптимизированная модель для LES, нужен проверенный llama.cpp-omni, 16+ слотов экспертов и физический тест памяти.")
+    val models = listOf(qwen15b, qwen4b, minicpm2b, minicpmLco, minicpm15b, qwen4moe, qwenVl4b)
 }
 
 /** App-owned storage; call download only after user initiates it, on an IO worker. */

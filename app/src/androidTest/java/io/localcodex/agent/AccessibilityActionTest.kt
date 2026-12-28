@@ -3,6 +3,8 @@ package io.localcodex.agent
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.UiAutomation
 import android.graphics.Rect
+import android.graphics.Bitmap
+import java.io.File
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
@@ -24,6 +26,7 @@ class AccessibilityActionTest {
     private val component="$fixture/io.localcodex.agent.fixture.AccessibilityFixtureActivity"
     private val serviceComponent="io.localcodex.agent.smoke/io.localcodex.agent.accessibility.VisibleScreenPreviewService"
     private lateinit var automation:UiAutomation
+    companion object { private var navigationRecoveryAttempted=false }
 
     @Before fun init(){
         check(instrumentation.targetContext.packageName=="io.localcodex.agent.smoke")
@@ -51,9 +54,32 @@ class AccessibilityActionTest {
         assertEquals(serviceComponent,shell("settings get secure accessibility_button_targets").trim())
         assertTrue("Wrong enabled component:\n$dump",enabled.contains(serviceComponent))
         assertTrue("Service not bound:\n$dump",bound.contains("Service[label=Local Codex,") && bound.contains("requestA11yBtn=true"))
-        await("system accessibility button available",20_000){Service.buttonAvailable}
+        // The API documents availability as dependent on current foreground UI.
+        // Check with the actual test fixture foreground, not Local Codex.
         bringFixture("reset")
-        await("real SystemUI button visible",15_000){a11yBounds()!=null}
+        try {
+            await("button available in fixture",7_000){Service.buttonAvailable}
+        } catch (_: AssertionError) {
+            if(navigationRecoveryAttempted) {
+                snapshotDiagnostics("unavailable")
+                throw AssertionError("System button unavailable after the one suite-level recovery attempt")
+            }
+            navigationRecoveryAttempted=true
+            snapshotDiagnostics("before-nav-transition")
+            // One ordinary fixture-owned navigation visibility transition to ask
+            // SystemUI to render its bar afresh. No AppOps/permission adjustment,
+            // no accessibility callback simulation. If unavailable, fail.
+            bringFixture("navhide")
+            SystemClock.sleep(700)
+            bringFixture("navshow")
+        }
+        try {
+            await("system accessibility button available in fixture",20_000){Service.buttonAvailable}
+            await("real SystemUI button visible",15_000){a11yBounds()!=null}
+        } catch (e:AssertionError) {
+            snapshotDiagnostics("unavailable")
+            throw e
+        }
     }
 
     @After fun cleanup(){ Service.clearSelection() }
@@ -77,6 +103,45 @@ class AccessibilityActionTest {
         assertEquals(serviceComponent,shell("settings get secure enabled_accessibility_services").trim())
         assertEquals(serviceComponent,shell("settings get secure accessibility_button_targets").trim())
         android.util.Log.i("A11yFixture","Enabled service after instrumentation + UiAutomation setup")
+    }
+
+    private fun snapshotDiagnostics(stage:String) {
+        runCatching { liveDiagnostics(stage) }.onFailure { android.util.Log.w("A11yFixture","Live diagnostic collection failed: $stage",it) }
+    }
+    private fun liveDiagnostics(stage:String) {
+        // Only captured in the isolated .smoke fixture before test teardown.
+        val dir=instrumentation.targetContext.filesDir
+        val report=buildString {
+            appendLine("stage=$stage connected=${Service.connected} available=${Service.buttonAvailable} foreground=${foreground()}")
+            appendLine("a11yBounds=${runCatching{a11yBounds()}.getOrNull()}")
+            appendLine("navigation_mode=${shell("settings get secure navigation_mode").trim()}")
+            appendLine("accessibility_button_mode=${shell("settings get secure accessibility_button_mode").trim()}")
+            appendLine("button_targets=${shell("settings get secure accessibility_button_targets").trim()}")
+            appendLine("enabled_services=${shell("settings get secure enabled_accessibility_services").trim()}")
+            appendLine("READ ONLY AppOps: ${shell("cmd appops get io.localcodex.agent.smoke BIND_ACCESSIBILITY_SERVICE")}")
+            val windows=automation.windows.orEmpty()
+            try {
+                for(w in windows) {
+                    val root=w.root
+                    try {
+                        val b=Rect();w.getBoundsInScreen(b)
+                        appendLine("window ${w.id} type=${w.type} bounds=$b package=${root?.packageName} title=${w.title}")
+                        if(root?.packageName?.toString()=="com.android.systemui") {
+                            val nodes=root.findAccessibilityNodeInfosByViewId("com.android.systemui:id/accessibility_button")
+                            try { nodes.forEach { appendLine("actual button visible=${it.isVisibleToUser} enabled=${it.isEnabled} clickable=${it.isClickable}") } }
+                            finally { nodes.forEach{it.recycle()} }
+                        }
+                    }finally {root?.recycle()}
+                }
+            }finally {windows.forEach{it.recycle()}}
+            appendLine(shell("dumpsys accessibility"))
+        }
+        File(dir,"a11y-live-$stage.txt").writeText(report)
+        automation.takeScreenshot()?.let { bitmap ->
+            try { File(dir,"a11y-live-$stage.png").outputStream().use {bitmap.compress(Bitmap.CompressFormat.PNG,100,it)} }
+            finally {bitmap.recycle()}
+        }
+        android.util.Log.i("A11yFixture","Live diagnostic stage=$stage connected=${Service.connected} available=${Service.buttonAvailable}")
     }
 
     private fun shell(cmd:String):String =

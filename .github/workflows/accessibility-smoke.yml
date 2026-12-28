@@ -79,6 +79,13 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/smoke"
           adb shell dumpsys accessibility > "$RUNNER_TEMP/smoke/accessibility-after.txt" || true
+          for stage in before-nav-transition unavailable; do
+            for ext in txt png; do
+              n="a11y-live-$stage.$ext"
+              adb exec-out run-as io.localcodex.agent.smoke cat "files/$n" > "$RUNNER_TEMP/smoke/$n" || rm -f "$RUNNER_TEMP/smoke/$n"
+              test -s "$RUNNER_TEMP/smoke/$n" || rm -f "$RUNNER_TEMP/smoke/$n"
+            done
+          done
           adb shell uiautomator dump /sdcard/accessibility-fixture.xml || true
           adb pull /sdcard/accessibility-fixture.xml "$RUNNER_TEMP/smoke/accessibility-fixture.xml" || true
           adb logcat -d > "$RUNNER_TEMP/smoke/logcat.txt" || true

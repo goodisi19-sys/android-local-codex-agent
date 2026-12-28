@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
 import android.widget.Button;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -44,6 +45,12 @@ public class AccessibilityFixtureActivity extends Activity {
             button.setText("Overview");
         } else if ("sensitive".equals(mode)) {
             button.setText("Enter password");
+        } else if ("navhide".equals(mode)) {
+            // Ordinary app UI transition; does not change accessibility permissions.
+            getWindow().getDecorView().setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        } else if ("navshow".equals(mode)) {
+            getWindow().getDecorView().setSystemUiVisibility(0);
         }
     }
 }

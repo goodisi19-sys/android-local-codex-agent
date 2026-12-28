@@ -1,0 +1,111 @@
+name: Actual ARM64 Android JNI probe (official NDK translation)
+on:
+  workflow_dispatch:
+  push:
+    branches: ['dev/native-arm64/**']
+permissions:
+  contents: read
+jobs:
+  translated-jni:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Install official SDK and Google APIs emulator
+        run: |
+          set -euxo pipefail
+          evidence="$RUNNER_TEMP/native-arm64-evidence"
+          mkdir -p "$evidence"
+          uname -a | tee "$evidence/host.txt"
+          test "$(uname -m)" = x86_64
+          test -c /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          manager="$(find "$ANDROID_HOME/cmdline-tools" -type f -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+          "$manager" --sdk_root="$ANDROID_HOME" 'platform-tools' 'platforms;android-35' 'build-tools;35.0.0' 'emulator' 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -version 2>&1 | tee "$evidence/emulator-version.txt"
+          "$ANDROID_HOME/emulator/emulator" -accel-check | tee "$evidence/accel.txt"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/arm64-jni-avds"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo no | "$(dirname "$manager")/avdmanager" create avd --force -n local-codex-native -p "$ANDROID_AVD_HOME/local-codex-native.avd" -k 'system-images;android-35;google_apis;x86_64' -d pixel_6
+      - name: Build actual debug and instrumentation APK (keep ARM libs)
+        run: |
+          set -euxo pipefail
+          gradle --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+          app="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          test_apk="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' -print -quit)"
+          test -f "$app" && test -f "$test_apk"
+          unzip -Z1 "$app" > "$RUNNER_TEMP/native-arm64-evidence/apk-files.txt"
+          for lib in libnpu_jni.so libgeniex_plugin_llama_cpp.so libggml-cpu.so; do
+            grep -Fx "lib/arm64-v8a/$lib" "$RUNNER_TEMP/native-arm64-evidence/apk-files.txt"
+            unzip -p "$app" "lib/arm64-v8a/$lib" > "$RUNNER_TEMP/$lib"
+            readelf -h "$RUNNER_TEMP/$lib" | tee "$RUNNER_TEMP/native-arm64-evidence/$lib.elf.txt" | grep 'AArch64'
+            rm "$RUNNER_TEMP/$lib"
+          done
+          sha256sum "$app" | tee "$RUNNER_TEMP/native-arm64-evidence/apk-sha256.txt"
+      - name: Launch emulator and verify NDK ARM64 translation prerequisite
+        run: |
+          set -euxo pipefail
+          nohup "$ANDROID_HOME/emulator/emulator" -avd local-codex-native -memory 6144 -cores 4 -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -camera-back none -camera-front none > "$RUNNER_TEMP/native-arm64-evidence/emulator.log" 2>&1 &
+          timeout 300 adb wait-for-device
+          timeout 300 bash -c 'until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 2; done'
+          adb shell input keyevent 82
+          adb shell getprop ro.product.cpu.abilist | tee "$RUNNER_TEMP/native-arm64-evidence/guest-abilist.txt"
+          adb shell getprop ro.dalvik.vm.native.bridge | tee "$RUNNER_TEMP/native-arm64-evidence/native-bridge.txt"
+          adb shell uname -m | tee "$RUNNER_TEMP/native-arm64-evidence/guest-arch.txt"
+          abi="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          bridge="$(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
+          case ",$abi," in *,arm64-v8a,*) ;; *) echo 'ARM64 ABI unavailable'; exit 2 ;; esac
+          test -n "$bridge" && test "$bridge" != 0
+          test "$(adb shell uname -m | tr -d '\r')" = x86_64
+      - name: Force ARM64 APK installation and native JNI preflight without model
+        run: |
+          set -euxo pipefail
+          app="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          test_apk="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' -print -quit)"
+          adb install --abi arm64-v8a -r "$app"
+          adb install -r "$test_apk"
+          adb shell dumpsys package io.localcodex.agent | tr -d '\r' > "$RUNNER_TEMP/native-arm64-evidence/package-abi.txt"
+          grep -Eq '^ +primaryCpuAbi=arm64-v8a$' "$RUNNER_TEMP/native-arm64-evidence/package-abi.txt"
+          adb shell am instrument -w -r --abi arm64-v8a -e nativeArm64Probe true -e class io.localcodex.agent.NativeArm64ProbeTest#jniPreflight io.localcodex.agent.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/native-arm64-evidence/preflight.txt"
+          grep -Eq '^OK \(1 test\)' "$RUNNER_TEMP/native-arm64-evidence/preflight.txt"
+      - name: Download tiny pinned probe only after native preflight succeeds
+        run: |
+          set -euxo pipefail
+          model="$RUNNER_TEMP/Qwen3-0.6B-Q4_0.gguf"
+          curl -fL --retry 2 --connect-timeout 15 --max-time 300 'https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/233b3855f89029f46416b3e8fe5970c79b2ad25d/Qwen3-0.6B-Q4_0.gguf' -o "$model"
+          test "$(stat -c %s "$model")" = 382156480
+          echo "b7b25e3da47d2ed5dadb412377bf82f29414b379c87e6404e808dd29f1cf06bd  $model" | sha256sum -c
+          # Debuggable test package only. Stage the verified model into its own files directory.
+          adb shell run-as io.localcodex.agent mkdir -p files/models
+          adb shell -T "run-as io.localcodex.agent sh -c 'cat > files/models/Qwen3-0.6B-Q4_0.gguf'" < "$model"
+          adb shell run-as io.localcodex.agent ls -l files/models/Qwen3-0.6B-Q4_0.gguf
+          rm -f "$model"
+      - name: Run actual ARM64 GenieX CPU inference inside Android application
+        run: |
+          set -euxo pipefail
+          adb shell am instrument -w -r --abi arm64-v8a -e nativeArm64Probe true -e class io.localcodex.agent.NativeArm64ProbeTest#diagnosticCpuInference io.localcodex.agent.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/native-arm64-evidence/inference.txt"
+          grep -Eq '^OK \(1 test\)' "$RUNNER_TEMP/native-arm64-evidence/inference.txt"
+      - name: Capture actual JNI evidence and cleanup
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/native-arm64-evidence"
+          adb logcat -d -s NativeArm64Probe:I GenieXSdk:V AndroidRuntime:E libc:E > "$RUNNER_TEMP/native-arm64-evidence/native-logcat.txt" || true
+          adb shell dumpsys meminfo io.localcodex.agent > "$RUNNER_TEMP/native-arm64-evidence/app-memory.txt" || true
+          adb shell run-as io.localcodex.agent rm -f files/models/Qwen3-0.6B-Q4_0.gguf || true
+          rm -f "$RUNNER_TEMP/Qwen3-0.6B-Q4_0.gguf"
+          adb emu kill || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-arm64-jni-evidence
+          path: ${{ runner.temp }}/native-arm64-evidence/
+          retention-days: 7

@@ -48,7 +48,7 @@ class ConfirmationGate(
 }
 
 sealed interface ToolResult {
-    data class Text(val text: String) : ToolResult
+    data class Text(val text: String, val verbatimComplete:Boolean=false) : ToolResult
     data class NeedsConfirmation(val request: ConfirmationRequest) : ToolResult
 }
 
@@ -70,7 +70,7 @@ class WorkspaceTools(private val root: File, private val gate: ConfirmationGate 
     @Synchronized fun execute(action: WorkspaceAction): ToolResult {
         val target = validate(action)
         return if (action is WorkspaceAction.Read) {
-            ToolResult.Text(SafeTextPolicy.read(target,maxFileBytes))
+            SafeTextPolicy.readResult(target,maxFileBytes).let{ToolResult.Text(it.text,it.unchanged)}
         } else {
             ToolResult.NeedsConfirmation(gate.request(action, state(target), canonicalRoot.path))
         }

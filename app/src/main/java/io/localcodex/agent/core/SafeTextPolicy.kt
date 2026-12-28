@@ -13,19 +13,23 @@ import java.nio.file.StandardOpenOption
 internal object SafeTextPolicy {
     private val privateKeyMarker=Regex("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",RegexOption.IGNORE_CASE)
 
-    fun fromBytes(bytes:ByteArray):String {
+    data class ReadText(val text:String,val unchanged:Boolean)
+    private fun decodedRead(bytes:ByteArray):ReadText {
         val decoded=Charsets.UTF_8.newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
             .decode(ByteBuffer.wrap(bytes)).toString()
-        return sanitize(decoded)
+        val sanitized=sanitize(decoded)
+        return ReadText(sanitized,sanitized==decoded)
     }
+    fun fromBytes(bytes:ByteArray):String=decodedRead(bytes).text
     fun sanitize(text:String):String {
         require(!privateKeyMarker.containsMatchIn(text)) {"Protected key document cannot be read"}
         require(text.none{it.isISOControl() && it !in setOf('\n','\r','\t')}) {"Non-text file cannot be read"}
         return SecretRedactor.redact(text.map{ if(it.code in 0x202a..0x202e || it.code in 0x2066..0x2069) ' ' else it }.joinToString(""))
     }
-    fun read(file:File,maxBytes:Long):String {
+    fun read(file:File,maxBytes:Long):String=readResult(file,maxBytes).text
+    fun readResult(file:File,maxBytes:Long):ReadText {
         require(maxBytes in 1..16_000_000L)
         val output=ByteArrayOutputStream()
         Files.newInputStream(file.toPath(),StandardOpenOption.READ,LinkOption.NOFOLLOW_LINKS).use { input ->
@@ -37,6 +41,6 @@ internal object SafeTextPolicy {
                 output.write(buffer,0,n)
             }
         }
-        return fromBytes(output.toByteArray())
+        return decodedRead(output.toByteArray())
     }
 }

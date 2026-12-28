@@ -1,0 +1,118 @@
+package io.localcodex.agent
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.view.WindowInsets
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.BufferedInputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.atomic.AtomicInteger
+import org.json.JSONObject
+import org.json.JSONArray
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+
+/** Actual MainActivity on an emulator. Synthetic loopback model, no native inference. */
+class ActivitySmokeTest {
+    @get:Rule val ui = createEmptyComposeRule()
+
+    @Test fun writeConfirmCopyAndRestart() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val calls = AtomicInteger()
+        val path = "ui-smoke.txt"
+        val file = java.io.File(context.filesDir, "workspace/$path")
+        val request = "Write smoke file, then finish."
+        val answer = "Smoke complete."
+        val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
+        val error = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val worker = Thread {
+            try {
+                repeat(2) { index ->
+                    server.accept().use { socket ->
+                        socket.soTimeout = 10000
+                        val input = BufferedInputStream(socket.getInputStream())
+                        val headers = mutableMapOf<String,String>()
+                        check(readLine(input).startsWith("POST /v1/chat/completions "))
+                        while (true) {
+                            val line = readLine(input)
+                            if (line.isEmpty()) break
+                            headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
+                        }
+                        val len = headers.getValue("content-length").toInt()
+                        require(len in 1..1000000)
+                        val bytes = ByteArray(len)
+                        var offset = 0
+                        while (offset < len) { val n = input.read(bytes,offset,len-offset); check(n>0); offset += n }
+                        val payload = JSONObject(String(bytes, Charsets.UTF_8))
+                        val messages = payload.getJSONArray("messages")
+                        val all = (0 until messages.length()).map { messages.getJSONObject(it).getString("content") }
+                        check(all.any { it.contains(request) })
+                        if (index == 1) check(all.last().contains("Write complete: $path"))
+                        val reply = if(index == 0) """{"type":"tool","tool":"workspace.write","arguments":{"path":"$path","content":"synthetic smoke"}}""" else """{"type":"final","text":"$answer"}"""
+                        val body = JSONObject().put("model","smoke-fake").put("choices",JSONArray().put(JSONObject().put("message",JSONObject().put("content",reply)))).toString().toByteArray(Charsets.UTF_8)
+                        socket.getOutputStream().apply { write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n".toByteArray()); write(body); flush() }
+                        calls.incrementAndGet()
+                    }
+                }
+            } catch(t: Throwable) { if(!server.isClosed) error.set(t) }
+        }.apply { isDaemon = true; start() }
+        try {
+            assertFalse("Use a fresh dedicated emulator",file.exists())
+            context.getSharedPreferences("settings", Context.MODE_PRIVATE).edit().putString("endpoint","http://127.0.0.1:${server.localPort}").putString("model","smoke-fake").commit()
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                ui.onNodeWithTag("main_menu").performClick()
+                ui.onNodeWithText("Модели").performClick()
+                ui.onNodeWithTag("external_runtime").performClick()
+                ui.onNodeWithTag("main_menu").performClick()
+                ui.onNodeWithText("Чат").performClick()
+                val chat = ui.onNodeWithTag("chat_messages")
+                val closed = chat.getUnclippedBoundsInRoot().height.value
+                assertTrue("Chat must occupy substantial portrait area",closed > 300f)
+                ui.onNodeWithTag("chat_input").performClick()
+                ui.onNodeWithTag("chat_input").performTextInput(request)
+                if(Build.VERSION.SDK_INT >= 30) {
+                    ui.waitUntil(10000) { var visible = false; scenario.onActivity { visible = it.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true }; visible }
+                }
+                ui.onNodeWithTag("chat_input").assertIsDisplayed()
+                ui.onNodeWithTag("chat_send").assertIsDisplayed()
+                val open = chat.getUnclippedBoundsInRoot().height.value
+                assertTrue("Keyboard must leave a usable chat area",open > 120f && open < closed)
+                ui.onNodeWithTag("chat_send").performClick()
+                ui.waitUntil(15000) { ui.onAllNodesWithTag("confirm_action").fetchSemanticsNodes().isNotEmpty() }
+                assertFalse("Write must not occur before approval",file.exists())
+                ui.onNodeWithTag("confirm_action").performClick()
+                ui.waitUntil(15000) { ui.onAllNodesWithText(answer).fetchSemanticsNodes().isNotEmpty() }
+                assertEquals("synthetic smoke",file.readText())
+                // The latest message is a final reply. Copy its actual text via the UI.
+                ui.onAllNodesWithText("Копировать").onLast().performClick()
+                scenario.onActivity { activity ->
+                    val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    assertEquals(answer,clipboard.primaryClip?.getItemAt(0)?.coerceToText(activity)?.toString())
+                }
+                assertEquals(2,calls.get())
+                assertNull(error.get())
+            }
+            // Launch a fresh activity instance with the same persisted Android sandbox.
+            ActivityScenario.launch(MainActivity::class.java).use {
+                ui.onNodeWithTag("main_menu").performClick()
+                ui.onNodeWithText("Журнал").performClick()
+                ui.waitUntil(15000) { ui.onAllNodesWithText("Write complete: $path").fetchSemanticsNodes().isNotEmpty() }
+                ui.onNodeWithText("Сохранённые подтверждённые действия").assertIsDisplayed()
+                ui.onNodeWithText("Write complete: $path").assertIsDisplayed()
+                assertEquals(2,calls.get())
+            }
+        } finally { server.close(); worker.join(2000) }
+    }
+
+    private fun readLine(input: BufferedInputStream): String {
+        val bytes = java.io.ByteArrayOutputStream()
+        while(true) { val ch = input.read(); check(ch >= 0); if(ch == 10) return bytes.toString("UTF-8").trimEnd('\r'); bytes.write(ch); check(bytes.size() < 8192) }
+    }
+}

@@ -256,7 +256,7 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
                 },
                 navigationIcon = {
                     Box {
-                        TextButton(onClick = { menuOpen = true }, modifier = Modifier.padding(start = 4.dp)) {
+                        TextButton(onClick = { menuOpen = true }, modifier = Modifier.padding(start = 4.dp).testTag("main_menu")) {
                             Text("☰", style = MaterialTheme.typography.titleLarge)
                         }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
@@ -311,7 +311,7 @@ fun AgentScreen(state: AgentUiState, actions: AgentScreenActions = AgentScreenAc
                         if (reviewScroll.canScrollForward) Text("↓ Прокрутите для просмотра оставшегося текста", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     }
                 },
-                confirmButton = { Button(onClick = { actions.onConfirm(confirmation.id) }) { Text(confirmation.confirmLabel) } },
+                confirmButton = { Button(onClick = { actions.onConfirm(confirmation.id) }, modifier = Modifier.testTag("confirm_action")) { Text(confirmation.confirmLabel) } },
                 dismissButton = { TextButton(onClick = { actions.onReject(confirmation.id) }) { Text("Отмена") } },
             )
             }
@@ -422,7 +422,7 @@ private fun ColumnScope.ChatPage(state: AgentUiState, actions: AgentScreenAction
         Button(
             onClick = { if (state.draft.isNotBlank() && !state.busy) actions.onSend(state.draft) },
             enabled = state.draft.isNotBlank() && !state.busy && !state.embeddedLoading && !state.testingApi && !state.githubBusy && !state.benchmarking && state.confirmation==null,
-            modifier = Modifier.padding(bottom = 4.dp).height(52.dp),
+            modifier = Modifier.padding(bottom = 4.dp).height(52.dp).testTag("chat_send"),
             shape = CircleShape,
         ) { Text("➤", style = MaterialTheme.typography.titleMedium) }
     }
@@ -516,7 +516,7 @@ private fun ModelsPage(state: AgentUiState, actions: AgentScreenActions) {
                 Column { Text("Встроенная модель", style = MaterialTheme.typography.titleMedium); Text("Запуск на устройстве", style = MaterialTheme.typography.bodySmall) }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(selected = state.runtimeMode == AgentRuntimeMode.External, enabled = canChange, onClick = { actions.onRuntimeModeChange(AgentRuntimeMode.External) })
+                RadioButton(selected = state.runtimeMode == AgentRuntimeMode.External, modifier = Modifier.testTag("external_runtime"), enabled = canChange, onClick = { actions.onRuntimeModeChange(AgentRuntimeMode.External) })
                 Column { Text("Внешний локальный API", style = MaterialTheme.typography.titleMedium); Text("localhost · параметры в настройках", style = MaterialTheme.typography.bodySmall) }
             }
         }

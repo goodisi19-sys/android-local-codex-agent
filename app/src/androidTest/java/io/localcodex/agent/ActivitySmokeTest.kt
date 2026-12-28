@@ -28,8 +28,8 @@ class ActivitySmokeTest {
         val calls = AtomicInteger()
         val path = "ui-smoke.txt"
         val file = java.io.File(context.filesDir, "workspace/$path")
-        val request = "Write smoke file, then finish."
-        val answer = "Smoke complete."
+        val request = "Создай тестовый файл и заверши задачу."
+        val answer = "Тестовый файл создан."
         val server = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
         val error = java.util.concurrent.atomic.AtomicReference<Throwable?>()
         val worker = Thread {
@@ -73,7 +73,8 @@ class ActivitySmokeTest {
                 ui.onNodeWithTag("main_menu").performClick()
                 ui.onNodeWithText("Чат").performClick()
                 val chat = ui.onNodeWithTag("chat_messages")
-                val closed = chat.getUnclippedBoundsInRoot().height.value
+                val closed = chat.getUnclippedBoundsInRoot().let { (it.bottom - it.top).value }
+                screenshot(context, "chat-before")
                 assertTrue("Chat must occupy substantial portrait area",closed > 300f)
                 ui.onNodeWithTag("chat_input").performClick()
                 ui.onNodeWithTag("chat_input").performTextInput(request)
@@ -82,7 +83,8 @@ class ActivitySmokeTest {
                 }
                 ui.onNodeWithTag("chat_input").assertIsDisplayed()
                 ui.onNodeWithTag("chat_send").assertIsDisplayed()
-                val open = chat.getUnclippedBoundsInRoot().height.value
+                val open = chat.getUnclippedBoundsInRoot().let { (it.bottom - it.top).value }
+                screenshot(context, "chat-keyboard")
                 assertTrue("Keyboard must leave a usable chat area",open > 120f && open < closed)
                 ui.onNodeWithTag("chat_send").performClick()
                 ui.waitUntil(15000) { ui.onAllNodesWithTag("confirm_action").fetchSemanticsNodes().isNotEmpty() }
@@ -90,6 +92,12 @@ class ActivitySmokeTest {
                 ui.onNodeWithTag("confirm_action").performClick()
                 ui.waitUntil(15000) { ui.onAllNodesWithText(answer).fetchSemanticsNodes().isNotEmpty() }
                 assertEquals("synthetic smoke",file.readText())
+                if (Build.VERSION.SDK_INT >= 30) {
+                    scenario.onActivity { it.window.insetsController?.hide(WindowInsets.Type.ime()) }
+                    ui.waitUntil(10000) { var hidden = false; scenario.onActivity { hidden = it.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == false }; hidden }
+                }
+                ui.waitForIdle()
+                screenshot(context, "chat-answer")
                 // The latest message is a final reply. Copy its actual text via the UI.
                 ui.onAllNodesWithText("Копировать").onLast().performClick()
                 scenario.onActivity { activity ->
@@ -109,6 +117,16 @@ class ActivitySmokeTest {
                 assertEquals(2,calls.get())
             }
         } finally { server.close(); worker.join(2000) }
+    }
+
+    private fun screenshot(context: Context, name: String) {
+        val bitmap = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
+            ?: error("No emulator screenshot")
+        try {
+            java.io.File(context.filesDir, "$name.png").outputStream().use {
+                check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it))
+            }
+        } finally { bitmap.recycle() }
     }
 
     private fun readLine(input: BufferedInputStream): String {

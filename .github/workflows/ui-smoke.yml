@@ -48,11 +48,24 @@ jobs:
           adb shell settings put global animator_duration_scale 0
           adb shell settings put secure show_ime_with_hard_keyboard 1
       - name: Test real activity using synthetic model only
-        run: gradle --no-daemon -PemulatorSmoke=true :app:connectedDebugAndroidTest
+        run: |
+          set -euxo pipefail
+          gradle --no-daemon -PemulatorSmoke=true :app:assembleDebug :app:assembleDebugAndroidTest
+          app="$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)"
+          test_apk="$(find app/build/outputs/apk/androidTest/debug -name '*.apk' -print -quit)"
+          test -f "$app" && test -f "$test_apk"
+          adb install -r "$app"
+          adb install -r "$test_apk"
+          mkdir -p "$RUNNER_TEMP/smoke"
+          adb shell am instrument -w -r io.localcodex.agent.smoke.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/smoke/instrumentation.txt"
+          grep -Eq '^OK \(1 test\)' "$RUNNER_TEMP/smoke/instrumentation.txt"
       - name: Capture logs and final UI
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/smoke"
+          for n in chat-before chat-keyboard chat-answer; do
+            adb exec-out run-as io.localcodex.agent.smoke cat "files/$n.png" > "$RUNNER_TEMP/smoke/$n.png" || rm -f "$RUNNER_TEMP/smoke/$n.png"
+          done
           adb logcat -d > "$RUNNER_TEMP/smoke/logcat.txt" || true
           adb exec-out screencap -p > "$RUNNER_TEMP/smoke/screen.png" || true
           cp "$RUNNER_TEMP/emulator.log" "$RUNNER_TEMP/smoke/" || true
